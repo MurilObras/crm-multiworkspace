@@ -18,7 +18,9 @@
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 
-import { CHANNEL_PROVIDER_ZERNIO } from "./capabilities";
+import { CHANNEL_PROVIDER_AUCTAFLUX, CHANNEL_PROVIDER_ZERNIO } from "./capabilities";
+import { ingestAuctaFluxWebhook, readAuctaFluxWebhook } from "./auctaflux/webhook";
+import type { AuctaFluxWebhookEvent } from "./auctaflux/webhook";
 import { sincronizarSaudeDaConexao } from "./health";
 import {
   atualizarEspelhoDoTemplate,
@@ -61,7 +63,7 @@ export type InboundWebhookOutcome =
        * Quem investiga procura em lugares diferentes, e o segundo significa que
        * o fio mudou — a única causa possível num payload que passou pelo HMAC.
        */
-      code: "unauthorized" | "provider_mismatch" | "invalid_json" | "contrato_violado";
+      code: "unauthorized" | "provider_mismatch" | "invalid_json" | "contrato_violado" | "retry";
       message: string;
     };
 
@@ -70,18 +72,29 @@ export type InboundWebhookOutcome =
  * trabalho — e respondido sem nomear provider do lado de fora.
  */
 export function acceptsInboundWebhook(provider: string): boolean {
-  return provider === CHANNEL_PROVIDER_ZERNIO;
+  return provider === CHANNEL_PROVIDER_ZERNIO || provider === CHANNEL_PROVIDER_AUCTAFLUX;
+}
+
+export async function preflightInboundWebhook(admin: SupabaseClient, input: InboundWebhookInput) {
+  if (input.session.provider !== CHANNEL_PROVIDER_AUCTAFLUX) return { ok: true, archive: true } as const;
+  if (!input.secret) {
+    return { ok: false, code: "retry", message: "webhook_secret_unavailable" } as const;
+  }
+  return readAuctaFluxWebhook(admin, input);
 }
 
 export async function handleInboundWebhook(
   admin: SupabaseClient,
   input: InboundWebhookInput,
+  verifiedEvent?: AuctaFluxWebhookEvent,
 ): Promise<InboundWebhookOutcome> {
   const provider = input.session.provider as ChannelProvider;
 
   switch (provider) {
     case CHANNEL_PROVIDER_ZERNIO:
       return zernioInbound(admin, input);
+    case CHANNEL_PROVIDER_AUCTAFLUX:
+      return ingestAuctaFluxWebhook(admin, input, verifiedEvent);
     default:
       // Token de um canal que não entra por aqui. É configuração trocada, não
       // ataque — mas processar seria ler o payload com o parser errado.

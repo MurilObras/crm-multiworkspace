@@ -281,6 +281,7 @@ aplica.
 | `20261105210000` | `0245_media_responsible_controls` | Aviso ao cliente e consulta por falha de áudio configuráveis por agente/workspace; mantém padrões anteriores |
 | `20261105220000` | `0246_followup_delivery_reconciliation` | Reconcilia ações com fila/ledger por workspace, nó e ocupação; preserva entregas incertas e cancelamentos esperados. |
 | `20261109160000` | `0247_inbox_case_resolution` | Vincula resolução explícita à confirmação do envio humano, preserva decisões posteriores e recupera o efeito sem retransporte. |
+| `20261130180000` | `0248_auctaflux_channel` | Suporta a sessão de WhatsApp do provedor AuctaFlux, com credencial cifrada e vínculo único por instância ativa. |
 
 ## Reproducibility
 

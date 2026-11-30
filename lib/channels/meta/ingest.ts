@@ -24,9 +24,10 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { ARCHIVED_AT, queryTolerantToMissingArchived } from "../archived";
+import { CHANNEL_PROVIDER_META } from "../capabilities";
 import { aplicarEfeitosPosEntrada } from "../pos-entrada";
 import { encontrarContatoPorTelefone } from "../contato-por-telefone";
-import { canonicalPhoneBR, phoneLookupVariants } from "../phone-variants";
+import { canonicalPhoneBR } from "../phone-variants";
 import type { ChannelTenantScope } from "../types";
 import type { InboundMessageEvent } from "./webhook";
 import { extrairAtribuicaoMeta } from '../atribuicao-de-anuncio-oficial';
@@ -74,6 +75,7 @@ async function sessionByPhoneNumberId(
       .from("channel_sessions")
       .select("id, organization_id")
       .eq("organization_id", organizationId)
+      .eq("provider", CHANNEL_PROVIDER_META)
       .eq("meta_phone_number_id", phoneNumberId);
   const { data, error } = await queryTolerantToMissingArchived(
     () => base().is(ARCHIVED_AT, null).maybeSingle(),
@@ -134,7 +136,17 @@ export async function ingestMetaInbound(
   // chamador faz isso) evita a Meta re-entregar em loop algo que nunca vamos aceitar.
   if (!sessao) return { status: "no_session" };
 
+  return ingestOfficialMessage(admin, e, sessao, { direction: "inbound", source: "meta_webhook" });
+}
+
+export async function ingestOfficialMessage(
+  admin: Admin,
+  e: InboundMessageEvent,
+  sessao: { id: string; organization_id: string },
+  options: { direction: "inbound" | "outbound"; source: string; projectOnInsert?: true },
+): Promise<IngestOutcome> {
   const orgId = sessao.organization_id;
+  const { direction } = options;
 
   const existente = await findContactByVariants(admin, orgId, e.from);
   // Celular BR grava COM o nono. A busca acima já reencontra a grafia sem o 9;
@@ -175,8 +187,9 @@ export async function ingestMetaInbound(
       // descartava o resultado — a falha virou "recebido: 1" com nada gravado.
       channel_session_id: sessao.id,
       contact_id: contactId as string,
-      direction: "inbound",
-      status: "delivered",
+      direction,
+      status: direction === "inbound" ? "delivered" : "sent",
+      ...(direction === "outbound" ? { sent_via: "external_device" } : {}),
       // A Meta manda `contacts` (plural); o CHECK do banco espera `contact`.
       type: e.type === "text" ? "text" : e.type,
       body: e.type === "contact" ? (e.sharedContact?.name ?? e.text) : e.text,
@@ -184,6 +197,7 @@ export async function ingestMetaInbound(
       media_mime: e.media?.mime ?? null,
       sent_at: e.sentAt.toISOString(),
       metadata: {
+        ...(options.projectOnInsert ? { source: options.source } : {}),
         ...(e.media ? { meta_media_id: e.media.id, voice: e.media.voice } : {}),
         ...(e.sharedContact ? { shared_contact: e.sharedContact } : {}),
       },
@@ -201,15 +215,15 @@ export async function ingestMetaInbound(
   // Falha aqui não derruba a ingestão (a mensagem já entrou), mas o preview e a
   // janela ficariam desatualizados, então o erro sobe como `failed` parcial no log
   // do chamador em vez de sumir.
-  await admin.rpc("fn_mark_conversation_message" as never, {
+  if (!options.projectOnInsert) await admin.rpc("fn_mark_conversation_message" as never, {
     p_conv: conversationId as string,
-    p_direction: "inbound",
+    p_direction: direction,
     p_preview: previewOf(e),
     p_at: e.sentAt.toISOString(),
   } as never);
 
   const messageId = (inserida as { id: string } | null)?.id ?? "";
-  await aplicarEfeitosPosEntrada(admin, {
+  if (direction === "inbound") await aplicarEfeitosPosEntrada(admin, {
     atribuicao:extrairAtribuicaoMeta(e.referral),
     organizationId: orgId,
     contactId: contactId as string,
@@ -218,7 +232,7 @@ export async function ingestMetaInbound(
     channelSessionId: sessao.id,
     texto: e.text ?? null,
     nomeDoContato: e.profileName ?? null,
-    origem: "meta_webhook",
+    origem: options.source,
   });
 
   return {

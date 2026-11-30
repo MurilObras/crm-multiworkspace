@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "WhatsApp pela AuctaFlux",
+    "output": "auctaflux-channel.html",
+    "quality_profile": "standard"
+  },
+  "lanes": [
+    {
+      "id": "provider",
+      "label": "AuctaFlux"
+    },
+    {
+      "id": "crm",
+      "label": "Organização e caixa de entrada"
+    }
+  ],
+  "mainPath": [
+    "provider",
+    "webhook",
+    "message",
+    "inbox"
+  ],
+  "nodes": [
+    {
+      "id": "provider",
+      "lane": "provider",
+      "col": 1,
+      "type": "backend",
+      "label": "Instância de WhatsApp conectada na Flux"
+    },
+    {
+      "id": "webhook",
+      "lane": "crm",
+      "col": 2,
+      "type": "backend",
+      "label": "Webhook autenticado pelo segredo da instância"
+    },
+    {
+      "id": "message",
+      "lane": "crm",
+      "col": 3,
+      "type": "backend",
+      "label": "Ingestão e recibos limitados à organização e sessão"
+    },
+    {
+      "id": "inbox",
+      "lane": "crm",
+      "col": 4,
+      "type": "frontend",
+      "label": "Caixa de entrada e status da mensagem"
+    },
+    {
+      "id": "send",
+      "lane": "crm",
+      "col": 5,
+      "type": "backend",
+      "label": "Envio de texto com a chave cifrada da sessão"
+    }
+  ],
+  "edges": [
+    {
+      "from": "provider",
+      "to": "webhook"
+    },
+    {
+      "from": "webhook",
+      "to": "message"
+    },
+    {
+      "from": "message",
+      "to": "inbox"
+    },
+    {
+      "from": "inbox",
+      "to": "send"
+    },
+    {
+      "from": "send",
+      "to": "provider"
+    },
+    {
+      "from": "webhook",
+      "to": "provider",
+      "label": "Reentrega quando o recibo ainda não tem uma mensagem correspondente"
+    }
+  ]
+}
