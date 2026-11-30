@@ -36,7 +36,7 @@ import {
   abrirArquivoDoWebhook,
   fecharArquivoDoWebhook,
 } from "@/lib/channels/arquivo-de-webhook";
-import { acceptsInboundWebhook, handleInboundWebhook } from "@/lib/channels/inbound";
+import { acceptsInboundWebhook, handleInboundWebhook, preflightInboundWebhook } from "@/lib/channels/inbound";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { decryptWebhookSecret } from "@/lib/webhooks/secrets";
 
@@ -59,7 +59,7 @@ export async function POST(
   const rawBody = await req.text();
   const admin = createAdminClient();
 
-  const { data } = await queryTolerantToMissingArchived(
+  const { data, error } = await queryTolerantToMissingArchived(
     () =>
       admin
         .from("channel_sessions")
@@ -84,6 +84,7 @@ export async function POST(
     archived_at?: string | null;
   } | null;
 
+  if (error) return fail("service_unavailable", "webhook_session_unavailable", 503, { requestId });
   if (!sessao) return fail("not_found", "unknown webhook token", 404, { requestId });
 
   // Canal arquivado não ingere: o usuário mandou excluí-lo, e aceitar evento em
@@ -98,6 +99,13 @@ export async function POST(
 
   const cifrado = sessao.webhook_secret_encrypted;
   const secret = cifrado ? await decryptWebhookSecret(admin, cifrado as string) : null;
+  const input = { session: sessao, rawBody, headers: req.headers, secret };
+  const preflight = await preflightInboundWebhook(admin, input);
+  if (!preflight.ok) {
+    if (preflight.code === "retry") return fail("service_unavailable", preflight.message, 503, { requestId });
+    if (preflight.code === "unauthorized") return fail("unauthorized", preflight.message, 401, { requestId });
+    return fail("invalid_request", preflight.message, 400, { requestId });
+  }
 
   // ─── O corpo cru vai para o arquivo ANTES de qualquer processamento ────────
   //
@@ -105,21 +113,16 @@ export async function POST(
   // payload continua gravado, que é justamente quando alguém vai querer lê-lo.
   // Este caminho não gravava NADA, enquanto a rota do outro canal grava desde
   // sempre: era o único canal sem instrumento para investigar o que chegou.
-  const arquivo = await abrirArquivoDoWebhook(admin, {
+  const arquivo = preflight.archive ? await abrirArquivoDoWebhook(admin, {
     organizationId: sessao.organization_id,
     channelSessionId: sessao.id,
     provider: sessao.provider,
     rawBody,
     headers: req.headers,
-  });
+  }) : null;
 
   try {
-    const r = await handleInboundWebhook(admin, {
-      session: sessao,
-      rawBody,
-      headers: req.headers,
-      secret,
-    });
+    const r = await handleInboundWebhook(admin, input, "event" in preflight ? preflight.event : undefined);
 
     if (r.ok) {
       await fecharArquivoDoWebhook(admin, arquivo, {
@@ -132,7 +135,6 @@ export async function POST(
       return ok(r.body, { requestId });
     }
 
-    const status = r.code === "unauthorized" ? 401 : 400;
     await fecharArquivoDoWebhook(admin, arquivo, {
       status: "error",
       // `false` SÓ quando a recusa foi por assinatura. Um payload bem assinado
@@ -141,12 +143,9 @@ export async function POST(
       validSignature: r.code === "unauthorized" ? false : null,
       erro: r.message,
     });
-    return fail(
-      r.code === "unauthorized" ? "unauthorized" : "invalid_request",
-      r.message,
-      status,
-      { requestId },
-    );
+    if (r.code === "retry") return fail("service_unavailable", r.message, 503, { requestId });
+    if (r.code === "unauthorized") return fail("unauthorized", r.message, 401, { requestId });
+    return fail("invalid_request", r.message, 400, { requestId });
   } catch (err) {
     const detalhe = err instanceof Error ? err.message : "ingest_failed";
     await fecharArquivoDoWebhook(admin, arquivo, {

@@ -14,7 +14,8 @@
 export type ChannelSessionRef =
   | { provider: "waha"; waha_session_name: string }
   | { provider: "meta_cloud"; meta_phone_number_id: string }
-  | { provider: "zernio"; zernio_account_id: string };
+  | { provider: "zernio"; zernio_account_id: string }
+  | { provider: "auctaflux"; meta_phone_number_id: string };
 
 /**
  * Colunas que um `select` do PostgREST precisa trazer para `resolveSessionRef`
@@ -27,6 +28,7 @@ export const CHANNEL_SESSION_REF_COLUMNS =
 export function resolveSessionRef(session: ChannelSessionRef): string {
   switch (session.provider) {
     case "meta_cloud":
+    case "auctaflux":
       return session.meta_phone_number_id;
     case "waha":
       return session.waha_session_name;

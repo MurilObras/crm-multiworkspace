@@ -69,6 +69,16 @@ export const CHANNEL_CAPABILITIES: Record<ChannelProvider, ChannelCapabilities> 
     groups: "limited",
     costPerMessage: true,
   },
+  auctaflux: {
+    freeformOutsideWindow: false,
+    requiresTemplates: true,
+    canManageTemplates: false,
+    banRisk: false,
+    minIntervalMs: 6000,
+    voiceNote: "opus-only",
+    groups: "none",
+    costPerMessage: true,
+  },
 };
 
 /**
@@ -90,6 +100,7 @@ export const DEFAULT_CHANNEL_PROVIDER: ChannelProvider = "waha";
 export const CHANNEL_PROVIDER_WAHA: ChannelProvider = "waha";
 export const CHANNEL_PROVIDER_META: ChannelProvider = "meta_cloud";
 export const CHANNEL_PROVIDER_ZERNIO: ChannelProvider = "zernio";
+export const CHANNEL_PROVIDER_AUCTAFLUX: ChannelProvider = "auctaflux";
 
 /** A ingestão de respostas citadas desta primeira versão está disponível no canal por QR. */
 export function supportsResponsibleReplies(provider: ChannelProvider | null | undefined): boolean {

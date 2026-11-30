@@ -24,7 +24,7 @@ import { audit } from "@/lib/audit";
 import { ok, fail } from "@/lib/api/wrappers";
 import { loadAuthUser, resolveActiveOrg } from "@/lib/auth/server";
 import { requireRole } from "@/lib/auth/require-role";
-import { CHANNEL_PROVIDER_WAHA } from "@/lib/channels/capabilities";
+import { CHANNEL_PROVIDER_AUCTAFLUX, CHANNEL_PROVIDER_WAHA } from "@/lib/channels/capabilities";
 import { numeroObservadoDaSessao } from "@/lib/channels/numero-observado";
 import { isChannelStatus } from "@/lib/schemas/channels";
 import { createAdminClient } from "@/lib/supabase/admin";
@@ -328,18 +328,23 @@ export async function DELETE(
     // o que a plataforma tem configurado do outro lado deixa de valer. Só faz
     // sentido no ramo que PRESERVA a linha — no hard delete ela some inteira.
     patch.meta_token_encrypted = null;
+    if (session.provider === CHANNEL_PROVIDER_AUCTAFLUX) {
+      patch.auctaflux_key_encrypted = null;
+      patch.webhook_secret_encrypted = null;
+    }
     patch.webhook_path_token = randomUUID().replace(/-/g, "");
   }
 
+  const writer = session.provider === CHANNEL_PROVIDER_AUCTAFLUX ? createAdminClient() : supabase;
   if (arquivar) {
-    const { error: archErr } = await supabase
+    const { error: archErr } = await writer
       .from("channel_sessions")
       .update(patch)
       .eq("organization_id", activeOrg.orgId)
       .eq("id", id);
     if (archErr) return fail("internal_error", archErr.message, 500, { requestId });
   } else {
-    const { error: delErr } = await supabase
+    const { error: delErr } = await writer
       .from("channel_sessions")
       .delete()
       .eq("organization_id", activeOrg.orgId)

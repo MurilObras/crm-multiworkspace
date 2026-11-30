@@ -102,6 +102,7 @@ describe("ingestão do canal oficial — a organização vem do token", () => {
       expect(consultas[0]?.tabela).toBe("channel_sessions");
       expect(consultas[0]?.filtros).toEqual({
         organization_id: ORG_DO_TOKEN,
+        provider: "meta_cloud",
         meta_phone_number_id: "111",
         archived_at: null,
       });
@@ -154,6 +155,7 @@ describe("ingestão do canal oficial — a organização vem do token", () => {
     expect(consultas).toHaveLength(2);
     expect(consultas[1]?.filtros).toEqual({
       organization_id: ORG_DO_TOKEN,
+      provider: "meta_cloud",
       meta_phone_number_id: "111",
     });
   });
