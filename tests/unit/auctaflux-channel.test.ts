@@ -53,6 +53,13 @@ function request(type: string, payload: object, workspace = workspaceId) {
 
 const message = { from: "5562999990000", id: "wamid.test", type: "text", text: { body: "Olá" } };
 
+function passthrough(value: object, phone = phoneNumberId, field = "messages") {
+  return {
+    field,
+    value: { messaging_product: "whatsapp", metadata: { phone_number_id: phone }, ...value },
+  };
+}
+
 describe("webhook da Flux no canal do CRM", () => {
   it("entrega mensagem assinada para a sessão e organização do canal", async () => {
     const input = request("message", message);
@@ -100,5 +107,37 @@ describe("webhook da Flux no canal do CRM", () => {
     vi.mocked(applyMetaMessageStatus).mockResolvedValueOnce("pending_correlation");
     const input = request("message_status", { id: "wamid.test", status: "delivered" });
     expect(await handleInboundWebhook(admin, input)).toMatchObject({ ok: false, code: "retry" });
+  });
+
+  it("ingere todas as mensagens de texto do envelope passthrough observado no provedor", async () => {
+    const input = request("message", passthrough({ messages: [
+      { ...message, id: "wamid.passthrough_one", timestamp: "1796030400" },
+      { ...message, id: "wamid.passthrough_two", text: { body: "Segunda mensagem" } },
+    ] }));
+    expect(await handleInboundWebhook(admin, input)).toMatchObject({ ok: true });
+    for (const externalId of ["wamid.passthrough_one", "wamid.passthrough_two"]) {
+      expect(ingestOfficialMessage).toHaveBeenCalledWith(
+        admin, expect.objectContaining({ externalId }),
+        { id: "crm-session", organization_id: "crm-organization" },
+        expect.objectContaining({ direction: "inbound" }),
+      );
+    }
+  });
+
+  it("correlaciona recibos passthrough sem perder o ID da mensagem", async () => {
+    const input = request("message_status", passthrough({
+      statuses: [{ id: "wamid.passthrough_receipt", status: "delivered" }],
+    }));
+    expect(await handleInboundWebhook(admin, input)).toMatchObject({ ok: true });
+    expect(applyMetaMessageStatus).toHaveBeenCalledWith(
+      admin, { id: "crm-session", organizationId: "crm-organization", wabaId: null },
+      expect.objectContaining({ externalId: "wamid.passthrough_receipt", status: "delivered" }),
+    );
+  });
+
+  it("não aceita um lote passthrough assinado para outro número", async () => {
+    const input = request("message", passthrough({ messages: [message] }, "1234567891"));
+    expect(await handleInboundWebhook(admin, input))
+      .toMatchObject({ ok: false, code: "unauthorized", message: "webhook_phone_mismatch" });
   });
 });

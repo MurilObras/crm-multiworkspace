@@ -14,8 +14,31 @@ const envelopeSchema = z.object({
   received_at: z.iso.datetime({ offset: true }),
   meta_payload: z.unknown(),
 });
-export type AuctaFluxWebhookEvent = z.infer<typeof envelopeSchema>;
+export type AuctaFluxWebhookEvent = z.infer<typeof envelopeSchema> & { items?: unknown[] };
 type Rejected = Extract<InboundWebhookOutcome, { ok: false }>;
+const passthroughSchema = z.object({
+  field: z.string(),
+  value: z.object({
+    metadata: z.object({ phone_number_id: z.string().regex(/^\d{1,24}$/) }),
+    messages: z.array(z.unknown()).optional(),
+    statuses: z.array(z.unknown()).optional(),
+    message_echoes: z.array(z.unknown()).optional(),
+  }),
+});
+
+function readBatch(event: AuctaFluxWebhookEvent): { items: unknown[]; phoneNumberId?: string } | null {
+  const raw = event.meta_payload;
+  if (!raw || typeof raw !== "object" || (!("field" in raw) && !("value" in raw))) {
+    return { items: [raw] };
+  }
+  const parsed = passthroughSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const value = parsed.data.value;
+  const items = event.type === "message_status" ? value.statuses
+    : event.type === "message_echo" ? value.message_echoes ?? value.messages
+    : value.messages;
+  return items?.length ? { items, phoneNumberId: value.metadata.phone_number_id } : null;
+}
 const messageSchema = z.object({
   id: z.string().startsWith("wamid.").max(256),
   type: z.string(),
@@ -57,7 +80,7 @@ export async function readAuctaFluxWebhook(
   }
   const parsed = envelopeSchema.safeParse(raw);
   if (!parsed.success) return invalidPayload();
-  const event = parsed.data;
+  const event: AuctaFluxWebhookEvent = parsed.data;
   try {
     const binding = await getAuctaFluxWebhookBinding(admin, input.session);
     if (event.workspace_id !== binding?.workspaceId) {
@@ -66,6 +89,12 @@ export async function readAuctaFluxWebhook(
     if (!["message", "message_echo", "message_status"].includes(event.type)) {
       return { ok: true, event, archive: false };
     }
+    const batch = readBatch(event);
+    if (!batch) return invalidPayload();
+    if (batch.phoneNumberId && batch.phoneNumberId !== binding.phoneNumberId) {
+      return { ok: false, code: "unauthorized", message: "webhook_phone_mismatch" };
+    }
+    event.items = batch.items;
     const credentials = await resolveAuctaFluxCredentials(admin, {
       organizationId: input.session.organization_id,
       channelSessionId: input.session.id,
@@ -99,10 +128,25 @@ export async function ingestAuctaFluxWebhook(
   const result = verifiedEvent ? { ok: true, event: verifiedEvent } as const : await readAuctaFluxWebhook(admin, input);
   if (!result.ok) return result;
   const event = result.event;
+  let response: InboundWebhookOutcome = {
+    ok: true, body: { status: "ignored", reason: "unsupported_event" },
+  };
+  for (const payload of event.items ?? []) {
+    const outcome = await ingestAuctaFluxItem(admin, input, event, payload);
+    if (response.ok || (!outcome.ok && outcome.code === "retry")) response = outcome;
+  }
+  return response;
+}
 
+async function ingestAuctaFluxItem(
+  admin: SupabaseClient,
+  input: InboundWebhookInput,
+  event: AuctaFluxWebhookEvent,
+  raw: unknown,
+): Promise<InboundWebhookOutcome> {
   const { id, organization_id } = input.session;
   if (event.type === "message_status") {
-    const status = statusSchema.safeParse(event.meta_payload);
+    const status = statusSchema.safeParse(raw);
     if (!status.success) return invalidPayload();
     const receipt = status.data;
     const error = receipt.errors?.[0];
@@ -131,7 +175,7 @@ export async function ingestAuctaFluxWebhook(
     return { ok: true, body: { status: "ignored", reason: "unsupported_event" } };
   }
 
-  const message = messageSchema.safeParse(event.meta_payload);
+  const message = messageSchema.safeParse(raw);
   if (!message.success) return invalidPayload();
   const payload = message.data;
   if (payload.type !== "text") {
