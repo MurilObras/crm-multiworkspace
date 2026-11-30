@@ -4261,6 +4261,7 @@ export const DICIONARIO: Traducoes = {
   },
   "Não consegui enviar o modelo.": { es: "No pude enviar el modelo." },
   "Nenhum modelo aprovado ainda. Crie um em": { es: "Todavía no hay ningún modelo aprobado. Crea uno en" },
+  "Aguarde uma nova mensagem do contato para responder por este canal.": { es: "Espera un nuevo mensaje del contacto para responder por este canal." },
   "Conexões → Templates": { es: "Conexiones → Plantillas" },
   "e envie quando a plataforma aprovar.": { es: "y envíalo cuando la plataforma lo apruebe." },
   "Modelo aprovado": { es: "Modelo aprobado" },
