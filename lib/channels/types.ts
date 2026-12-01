@@ -16,6 +16,8 @@ export interface ChannelCapabilities {
   freeformOutsideWindow: boolean;
   /** A plataforma hospeda definições de mensagem que precisam de aprovação prévia. */
   requiresTemplates: boolean;
+  /** Para esta integração, o fallback automatizado autorizado é somente Utility. */
+  utilityFollowupFallback: boolean;
   /**
    * O canal permite CRIAR e EDITAR essas definições pela API — ou só lê as que
    * já existem?
@@ -102,6 +104,7 @@ export interface OutboundEnvelope extends ChannelTenantScope {
   /** Endereço já resolvido por `resolveRecipient`. */
   to: string;
   kind: OutboundKind;
+  beforeTextTransport?: () => Promise<void>;
   body?: string;
   media?: OutboundMedia;
   /** Cartão de contato — preenchido quando `kind === "contact"`. */
@@ -295,6 +298,7 @@ export interface ChannelAdapter {
   }): Promise<FetchedMedia>;
 
   sendTemplate?(input: ChannelTenantScope & {
+    channelSessionId?: string;
     sessionRef: string;
     to: string;
     providerConversationId?: string | null;
@@ -302,6 +306,7 @@ export interface ChannelAdapter {
     language: string;
     /** Valores dos `{{n}}`, na ordem em que a definição os declara. */
     values: Record<string, string>;
+    beforeTemplateTransport?: () => Promise<void>;
   }): Promise<{ externalId: string | null }>;
 }
 
@@ -337,8 +342,8 @@ export interface ChannelTemplateDraft {
 }
 
 export interface ChannelTemplateOps {
-  list(input: ChannelTenantScope & { sessionRef: string }): Promise<ChannelTemplate[]>;
-  create(
+  list(input: ChannelTenantScope & { sessionRef: string; channelSessionId?: string }): Promise<ChannelTemplate[]>;
+  create?(
     input: ChannelTenantScope & { sessionRef: string; draft: ChannelTemplateDraft },
   ): Promise<ChannelTemplate>;
   /**
@@ -347,12 +352,12 @@ export interface ChannelTemplateOps {
    * edição joga o template de volta para revisão. Quem chama não precisa saber
    * disso; a plataforma recusa e o erro sobe com o código dela.
    */
-  update(input: ChannelTenantScope & {
+  update?(input: ChannelTenantScope & {
     sessionRef: string;
     name: string;
     patch: Partial<Pick<ChannelTemplateDraft, "components" | "category">>;
   }): Promise<ChannelTemplate>;
-  remove(
+  remove?(
     input: ChannelTenantScope & { sessionRef: string; name: string; language?: string },
   ): Promise<void>;
 }

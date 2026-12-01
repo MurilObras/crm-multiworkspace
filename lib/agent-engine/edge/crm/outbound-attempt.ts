@@ -4,7 +4,7 @@ import type { HandlerCtx } from '@/lib/api/handlers/types';
 import { ApiError } from '@/lib/api/types';
 import type { SendMessageInput as SinkInput } from '@/lib/schemas';
 import { sendMessageHandler } from '@/app/api/v1/messages/_handler';
-import { OutboundApprovalRevokedError, OutboundAudioUnavailableError, OutboundLeaseLostError, OutboundPreflightDeferredError, OutboundSupersededError, type OutboundAttemptWrite } from '@/lib/channels/delivery-error';
+import { OutboundApprovalRevokedError, OutboundAudioUnavailableError, OutboundLeaseLostError, OutboundPreflightDeferredError, OutboundSupersededError, OutboundWindowChangedError, type OutboundAttemptWrite } from '@/lib/channels/delivery-error';
 import { z } from 'zod';
 import { assertAudioStillApproved } from '../../agent/approved-audios';
 import { assertConversationAudioAvailable, assertRawMediaNotPreviouslyManaged } from '../../agent/conversation-audios';
@@ -18,6 +18,7 @@ import { prepareAgentMedia } from './prepare-media';
 import { followupJobGate } from './followup-job-gate';
 import { automaticPreflight } from '@/lib/automation/automatic-preflight';
 import { currentAutomaticRecipient } from '@/lib/automation/current-recipient';
+import { isUnavailableFollowupTemplate } from '@/lib/channels/followup-delivery';
 import { outboundTiming } from '@/lib/channels/outbound-timing';
 import { OUTBOUND_PREPARATION_BUDGET_MS,
   withServiceRequestBudget, resetServiceRequestBudget } from '@/lib/supabase/service-fetch';
@@ -68,18 +69,24 @@ async function executeAttempt(
   const { tenantId: org, leadId: contact, jobId: job, workerId: owner, seq } = input;
   if (!owner) throw new OutboundLeaseLostError();
   const hash = (body: string) => createHash('sha256').update(body).digest('hex');
-  const claim = await db.query<{ id: string; status: string }>(
+  type LedgerEntry = { id: string; status: string; window_reselect: boolean };
+  const claim = await db.query<LedgerEntry>(
     `with owner as materialized (
-       select id from job_queue where id=$1 and organization_id=$2 and contact_id is not distinct from $3
+       select id, kind='followup_turn' and payload->>'purpose'='send_message'
+         and payload->>'fallback_template_id' is not null as window_reselect
+       from job_queue where id=$1 and organization_id=$2 and contact_id is not distinct from $3
          and status='running' and locked_by=$4 for update
-     ) insert into send_ledger (organization_id,contact_id,job_id,seq,body_hash)
-       select $2,$3,id,$5,$6 from owner on conflict (job_id,seq) do nothing returning id,status`,
+     ), claimed as (insert into send_ledger (organization_id,contact_id,job_id,seq,body_hash)
+       select $2,$3,id,$5,$6 from owner on conflict (job_id,seq) do nothing returning id,status)
+     select claimed.*, owner.window_reselect from claimed cross join owner`,
     [job, org, contact, owner, seq, hash(input.media ? JSON.stringify({ body: input.body, media: input.media }) : input.body)],
   );
   let ledger = claim.rows[0];
   if (!ledger) {
-    const found = await db.query<{ id: string; status: string }>(
-      `select l.id,l.status from send_ledger l join job_queue j on j.id=l.job_id and j.organization_id=l.organization_id
+    const found = await db.query<LedgerEntry>(
+      `select l.id,l.status,j.kind='followup_turn' and j.payload->>'purpose'='send_message'
+         and j.payload->>'fallback_template_id' is not null as window_reselect
+       from send_ledger l join job_queue j on j.id=l.job_id and j.organization_id=l.organization_id
        where l.organization_id=$1 and l.contact_id is not distinct from $2 and l.job_id=$3 and l.seq=$4
          and j.status='running' and j.locked_by=$5`, [org, contact, job, seq, owner],
     );
@@ -169,7 +176,8 @@ async function executeAttempt(
   const outcome = await settle(previous, false);
   if (outcome) return outcome;
 
-  const persisted = (previous?.metadata?.outbound_attempt as { input?: SinkInput } | undefined)?.input;
+  const previousAttempt = previous?.metadata?.outbound_attempt as { input?: SinkInput; reselect_window?: boolean } | undefined;
+  const persisted = previousAttempt?.input;
   let audioSource = persisted ? previous?.metadata?.approved_media ?? previous?.metadata?.approved_audio
     : input.media && 'agent_id' in input.media ? { agent_id: input.media.agent_id,
       audio_id: 'audio_id' in input.media ? input.media.audio_id : input.media.media_id, media_type: input.media.type } : undefined;
@@ -192,6 +200,7 @@ async function executeAttempt(
   const approvalMetadata = () => audioSource ? { approved_media: audioSource,
     ...((audioSource as { media_type?: string }).media_type === 'audio' ? { approved_audio: audioSource } : {}) } : {};
   const messageId = previous?.id ?? key;
+  let preparedSnapshot: string | undefined;
 
   try {
     timing.phase('prepare_media');
@@ -204,6 +213,8 @@ async function executeAttempt(
           ...await prepareAgentMedia(cfg.supabase, input, key) }
         : { type: 'text' }),
     });
+    const snapshot = JSON.stringify({ ...prepared, metadata: undefined });
+    preparedSnapshot = snapshot;
     const rawFingerprint = prepared.metadata?.agent_media_fingerprint ?? previous?.metadata?.agent_media_fingerprint;
     const assertRawMedia = async () => {
       if (!audioSource && typeof rawFingerprint === 'string' && /^[a-f0-9]{64}$/.test(rawFingerprint))
@@ -238,8 +249,14 @@ async function executeAttempt(
           `with owner as materialized (select id from job_queue where id=$1 and organization_id=$2
              and status='running' and locked_by=$3 for update),
            prepared as (update messages set status='queued',
+             type=case when metadata#>>'{outbound_attempt,reselect_window}'='true' then $8::jsonb->>'type' else type end,
+             body=case when metadata#>>'{outbound_attempt,reselect_window}'='true' then $8::jsonb->>'body' else body end,
+             template_name=case when metadata#>>'{outbound_attempt,reselect_window}'='true' then $8::jsonb->>'template_name' else template_name end,
+             template_language=case when metadata#>>'{outbound_attempt,reselect_window}'='true' then $8::jsonb->>'template_language' else template_language end,
+             error_code=null, error_message=null,
              metadata=coalesce(metadata,'{}'::jsonb) || $7::jsonb
              where id=$4 and organization_id=$2 and exists(select 1 from owner)
+               and conversation_id=($8::jsonb->>'conversation_id')::uuid
                and status in ('queued','failed') and external_id is null
                and (metadata->'outbound_attempt'->'input' is null or
                     metadata->'outbound_attempt'->'input'=($7::jsonb)->'outbound_attempt'->'input')
@@ -247,11 +264,12 @@ async function executeAttempt(
            update send_ledger set crm_message_id=$4,body_hash=$5 where id=$6 and organization_id=$2
              and exists(select 1 from prepared) returning id`,
           [job, org, owner, messageId, hash(prepared.body ?? ''), key,
-            JSON.stringify({ ...approvalMetadata(), idempotency_key: key, outbound_attempt: { phase: 'prepared', input: { ...prepared, metadata: undefined } } })],
+            JSON.stringify({ ...approvalMetadata(), idempotency_key: key, outbound_attempt: { phase: 'prepared', input: { ...prepared, metadata: undefined } } }), snapshot],
         );
         if (!rows.length) throw new OutboundLeaseLostError();
       },
-      beforeTransport: async () => {
+      reselectOnWindowChange: ledger.window_reselect,
+      beforeTransport: async (_message, requiredWindow) => {
         const gate = await followupJobGate(db, org, job, contact, owner);
         if (gate.retryAt) throw new OutboundPreflightDeferredError('followup_paused');
         if (!gate.allowed) throw new ApiError(403, 'forbidden', undefined, job, 'followup_inactive');
@@ -261,7 +279,7 @@ async function executeAttempt(
         await assertAudioApproved();
         await assertRawMedia();
         await input.beforePersist?.();
-        const { rows } = await db.query<{ id: string }>(
+        const { rows } = await db.query<{ id: string | null; window_changed?: boolean }>(
           `with owner as materialized (select id from job_queue where id=$1 and organization_id=$2
              and status='running' and locked_by=$3 for update),
            eligible_flow as materialized (select e.id from followup_enrollments e join job_queue j
@@ -270,7 +288,9 @@ async function executeAttempt(
                and e.status in ('active','waiting_reply') and e.current_node_id=j.payload->>'node_id'
                and (j.payload->>'node_epoch' is null or e.node_epoch=(j.payload->>'node_epoch')::integer)
                and public.fn_followup_job_live($2,$1,j.contact_id) for update of e),
-           eligible_conversation as materialized (select v.id from conversations v join messages m
+           eligible_conversation as materialized (select v.id,
+             coalesce(v.last_inbound_at > clock_timestamp() - interval '24 hours', false) as window_open
+             from conversations v join messages m
              on m.conversation_id=v.id and m.organization_id=v.organization_id
              join contacts c on c.id=v.contact_id and c.organization_id=v.organization_id
              where m.id=$4 and v.organization_id=$2 and exists(select 1 from owner)
@@ -282,22 +302,31 @@ async function executeAttempt(
              on j.contact_id=c.id and j.organization_id=c.organization_id
              where j.id=$1 and j.organization_id=$2 and j.kind='followup_turn'
                and exists(select 1 from owner) and public.fn_obra_followup_live($2,$1,c.id)
-               and public.fn_followup_job_live($2,$1,c.id) for update of c)
-           update messages set status='sending',
+               and public.fn_followup_job_live($2,$1,c.id) for update of c),
+           start_transport as (update messages set status='sending',
               metadata=jsonb_set(metadata,'{outbound_attempt,phase}','"started"'::jsonb)
                 || coalesce((select jsonb_build_object('automation_destination_phone',c.phone_number)
                   from contacts c where c.id=messages.contact_id and c.organization_id=$2
                     and not c.is_anonymized), '{}'::jsonb)
            where id=$4 and organization_id=$2 and status='queued'
              and metadata->'outbound_attempt'->>'phase'='prepared'
+             and metadata->'outbound_attempt'->'input'=$7::jsonb
              and public.fn_case_internal_outbound_live($2,$1,$4)
              and ($5::boolean or exists(select 1 from eligible_conversation))
+             and ($6::text is null or not exists(select 1 from eligible_conversation where window_open<>($6='open')))
              and (not exists(select 1 from job_queue where id=$1 and organization_id=$2
                and payload->>'followup_enrollment_id' is not null) or exists(select 1 from eligible_flow))
              and (not exists(select 1 from job_queue where id=$1 and organization_id=$2 and kind='followup_turn')
                or exists(select 1 from eligible_contact))
-             and exists(select 1 from owner) returning id`, [job, org, owner, messageId, (options.actor?.type === 'user' || options.actor?.type === 'responsible')],
+             and exists(select 1 from owner) returning id)
+           select id, false as window_changed from start_transport
+           union all select null, true from eligible_conversation where $6::text is not null and window_open<>($6='open')`,
+          [job, org, owner, messageId, (options.actor?.type === 'user' || options.actor?.type === 'responsible'), requiredWindow ?? null, snapshot],
         );
+        if (rows[0]?.window_changed) {
+          if (ledger.window_reselect) throw new OutboundWindowChangedError();
+          throw new OutboundSupersededError();
+        }
         if (!rows.length) {
           const owned = await db.query('select id from job_queue where id=$1 and organization_id=$2 and status=\'running\' and locked_by=$3',
             [job, org, owner]);
@@ -319,6 +348,31 @@ async function executeAttempt(
     timing.fault();
     timing.phase('reconcile');
     if (error instanceof OutboundLeaseLostError) throw error;
+    if (previous && previousAttempt?.reselect_window && !preparedSnapshot) {
+      if (error instanceof Error && isUnavailableFollowupTemplate(error.message)) {
+        await writeAttemptState(previous.id, { expectedPhase: 'prepared', phase: 'rejected', retryable: false,
+          patch: { status: 'failed', error_code: error.message } });
+        return (await settle(await readMessage(), true))!;
+      }
+      throw error;
+    }
+    if (error instanceof OutboundWindowChangedError && ledger.window_reselect && preparedSnapshot) {
+      // Retoma o mesmo job para que ambos os consumidores recalculem a janela e
+      // reapliquem os gates de conteúdo. O marcador não pode apagar um STARTED.
+      const changed = await db.query(`with owner as materialized (
+          select id from job_queue where id=$1 and organization_id=$2 and contact_id is not distinct from $3
+            and status='running' and locked_by=$4 for update
+        ) update messages set metadata=jsonb_set(metadata,'{outbound_attempt}',
+            '{"phase":"prepared","reselect_window":true}'::jsonb), error_code=$7
+          where id=$5 and organization_id=$2 and contact_id is not distinct from $3
+            and metadata->>'idempotency_key'=$6 and status='queued' and external_id is null
+            and metadata->'outbound_attempt'->>'phase'='prepared'
+            and metadata->'outbound_attempt'->'input'=$8::jsonb
+            and exists(select 1 from owner) returning id`,
+        [job, org, contact, owner, messageId, key, error.message, preparedSnapshot]);
+      if (!changed.rows.length) throw new OutboundLeaseLostError();
+      return (await settle(await readMessage(), true))!;
+    }
     if (error instanceof OutboundSupersededError || error instanceof OutboundAudioUnavailableError) {
       const reason = error.message;
       const message = await readMessage();

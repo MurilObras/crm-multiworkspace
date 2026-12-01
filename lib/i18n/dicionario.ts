@@ -3539,6 +3539,16 @@ export const DICIONARIO: Traducoes = {
   "template(s)": { es: "plantilla(s)" },
   "Sincronizando…": { es: "Sincronizando…" },
   "Sincronizar com a Meta": { es: "Sincronizar con Meta" },
+  "Modelo Utility fora da janela de 24 horas": { es: "Plantilla Utility fuera de la ventana de 24 horas" },
+  "Dentro da janela sai o texto da etapa. Fora dela, só sai o modelo Utility aprovado.": {
+    es: "Dentro de la ventana se envía el texto del paso. Fuera de ella, solo se envía la plantilla Utility aprobada.",
+  },
+  "Modelo indisponível": { es: "Plantilla no disponible" },
+  "Sincronizando modelos…": { es: "Sincronizando plantillas…" },
+  "Sincronizar modelos aprovados": { es: "Sincronizar plantillas aprobadas" },
+  "Não foi possível sincronizar os modelos.": { es: "No se pudieron sincronizar las plantillas." },
+  "Algumas conexões não puderam sincronizar seus modelos.": { es: "Algunas conexiones no pudieron sincronizar sus plantillas." },
+  "Não foi possível carregar os modelos oficiais.": { es: "No se pudieron cargar las plantillas oficiales." },
   "Nenhum template ainda": { es: "Ninguna plantilla todavía" },
   "Crie templates no Gerenciador do WhatsApp e clique em": {
     es: "Crea plantillas en el Administrador de WhatsApp y haz clic en",

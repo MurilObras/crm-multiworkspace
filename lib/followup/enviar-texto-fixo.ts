@@ -15,7 +15,8 @@ import { ttlDaAutorizacaoMs } from "@/lib/ai/elegibilidade/gate";
 import type { FollowupJobRequest } from "@/lib/followup/engine";
 import { completeTurnForEnrollment, createPgAdminClient } from "@/lib/followup/turn-bridge";
 import { logger } from "@/lib/logger";
-import { followupNeedsTemplate, loadOfficialFollowupTemplate } from "@/lib/channels/followup-delivery";
+import { followupNeedsTemplate, isUnavailableFollowupTemplate, loadOfficialFollowupTemplate } from "@/lib/channels/followup-delivery";
+import { resolveUtilityFallbackSession } from "@/lib/channels/followup-template-catalog";
 import type { ChannelProvider } from "@/lib/channels";
 
 export interface InlineExecution {
@@ -89,7 +90,9 @@ export async function enviarTextoFixoPendente(
         actor: { type: 'webhook_source', id: enrollmentId }, requestId: `followup:${job.id}`,
       }, job.id as string, contactId, workerId, async () => {
         const boundConversationId = (enr.conversation_id as string | null) ?? undefined;
-        const sessionId = await sessaoProntaParaEnvio(admin, job.organization_id as string, contactId, undefined, boundConversationId);
+        const preferred = await resolveUtilityFallbackSession(admin, job.organization_id,
+          payload.fallback_template_id ?? payload.flow_fallback_template_id);
+        const sessionId = await sessaoProntaParaEnvio(admin, job.organization_id, contactId, preferred, boundConversationId);
         if (!sessionId) throw new Error('outbound_session_unavailable');
         const conversationId = await ensureConversation(
           admin,
@@ -133,7 +136,7 @@ export async function enviarTextoFixoPendente(
         if (!window.channel_sessions) throw new Error("followup_session_missing");
         const official = followupNeedsTemplate(window.channel_sessions.provider, window.last_inbound_at, new Date())
           ? await loadOfficialFollowupTemplate(admin, job.organization_id as string, sessionId,
-            payload.fallback_template_id, payload.fallback_template_values)
+            payload.fallback_template_id, payload.fallback_template_values, window.channel_sessions.provider)
           : null;
         return official ? { conversation_id: conversationId, type: "template", body: official.body,
             template_name: official.template.name, template_language: official.template.language,
@@ -156,7 +159,7 @@ export async function enviarTextoFixoPendente(
     } catch (err) {
       if (err instanceof OutboundLeaseLostError) continue;
       const message = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
-      const terminal = /^(messaging_window_closed|followup_template_(not_found|not_approved|missing_values))/.test(message);
+      const terminal = isUnavailableFollowupTemplate(message);
       logger.warn("[dev.pipeline] envio inline falhou", { error: message });
       if (message === 'followup_paused') await rescheduleJob(pool, job.id, workerId, { delayMs: 60_000, reason: message });
       else if (message === 'followup_not_eligible' || terminal) await cancelJob(pool, job.id, workerId, message);

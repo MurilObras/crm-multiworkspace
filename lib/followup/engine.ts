@@ -76,6 +76,7 @@ export interface FollowupJobRequest {
     /** action (mode 'template') — id em `message_templates`; o turno carrega o corpo e envia sem modelo. */
     template_id?: string;
     fallback_template_id?: string;
+    flow_fallback_template_id?: string;
     fallback_template_values?: Record<string, string>;
     volta_index?: number;
     volta_total?: number;
@@ -336,6 +337,7 @@ async function applyResult(
   smartWaits: EsperaAdaptativa[] = [],
   events: EnrollmentEventRef[] = [],
   respostaParaGravar: string | null = null,
+  flowFallbackTemplateId?: string,
 ): Promise<void> {
   const { db, clock, enqueueJob } = deps;
 
@@ -435,6 +437,7 @@ async function applyResult(
             enrollment_action_key: idemKey,
             ...(enrollment.node_epoch !== undefined ? { node_epoch: enrollment.node_epoch } : {}),
             ...turnPayloadExtras(node, smartWaits, events),
+            ...(flowFallbackTemplateId ? { flow_fallback_template_id: flowFallbackTemplateId } : {}),
             ...(result.fixed_body ? { fixed_body: result.fixed_body } : {}),
           },
         });
@@ -670,6 +673,10 @@ async function processEnrollment(
     smartWaits,
     events,
     node.type === "match_reply" && wokeEarly ? (lastInboundBody ?? "").trim() || null : null,
+    result.kind === "enqueue_turn"
+      ? graph.nodes.flatMap(candidate => candidate.type === "action" && candidate.config.fallback_template_id
+        ? [candidate.config.fallback_template_id] : [])[0]
+      : undefined,
   );
 }
 

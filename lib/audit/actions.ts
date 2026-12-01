@@ -250,6 +250,7 @@ export const AUDIT_ACTIONS = [
   "followup_enrollment.snoozed",
   "followup_enrollment.step_skipped",
   "template.created",
+  "template.synced",
   "template.updated",
   "template.deleted",
   "auth.signup_requested",

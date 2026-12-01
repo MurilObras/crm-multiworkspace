@@ -6,11 +6,12 @@
  * `allowlist` barra.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { CHANNEL_PROVIDER_META, DEFAULT_CHANNEL_PROVIDER } from "@/lib/channels/capabilities";
+import { CHANNEL_PROVIDER_AUCTAFLUX, CHANNEL_PROVIDER_META, DEFAULT_CHANNEL_PROVIDER } from "@/lib/channels/capabilities";
 
 const sendMessageHandler = vi.fn(async (..._a: unknown[]) => ({ id: "msg-1", status: "sent", error_code: null as string | null }));
 const decidir = vi.fn();
 const completeTurnForEnrollment = vi.fn(async (..._a: unknown[]) => {});
+const selectSession = vi.fn(async (..._a: unknown[]) => "sess-1");
 let currentFallback = false;
 
 vi.mock("@/app/api/v1/messages/_handler", () => ({ sendMessageHandler: (...a: unknown[]) => sendMessageHandler(...a) }));
@@ -31,7 +32,7 @@ vi.mock('@/lib/agent-engine/queue/queue', () => ({
 }));
 vi.mock("@/lib/automation/start-conversation", () => ({
   ensureConversation: async () => "conv-1",
-  sessaoProntaParaEnvio: async () => "sess-1",
+  sessaoProntaParaEnvio: (...a: unknown[]) => selectSession(...a),
 }));
 vi.mock("@/lib/ai/elegibilidade/consulta-supabase", () => ({
   decidirElegibilidadeDaConversaViaSupabase: (...a: unknown[]) => decidir(...a),
@@ -55,7 +56,7 @@ const JOB = {
 const statusUpdates: string[] = [];
 
 /** Admin stub: job_queue (select pending / claim / status) + followup_enrollments. */
-function admin(provider = DEFAULT_CHANNEL_PROVIDER, inbound: string | null = null, fallback = false) {
+function admin(provider = DEFAULT_CHANNEL_PROVIDER, inbound: string | null = null, fallback = false, category = "UTILITY") {
   currentFallback = fallback;
   const make = (table: string) => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -74,7 +75,8 @@ function admin(provider = DEFAULT_CHANNEL_PROVIDER, inbound: string | null = nul
       },
       maybeSingle: () => {
         if (table === "conversations") return Promise.resolve({ data: { last_inbound_at: inbound, channel_sessions: { provider } }, error: null });
-        if (table === "meta_templates") return Promise.resolve({ data: { name: "retorno", language: "pt_BR", status: "APPROVED",
+        if (table === "meta_templates") return Promise.resolve({ data: { name: "retorno", language: "pt_BR", status: "APPROVED", category,
+          channel_session_id: "sess-1", channel_sessions: { provider },
           parameter_format: "POSITIONAL", components: [{ type: "BODY", text: "Olá!" }] }, error: null });
         if (table === "job_queue" && chain._upd) return Promise.resolve({ data: { id: JOB.id }, error: null });
         if (table === "followup_enrollments")
@@ -119,6 +121,25 @@ describe("enviarTextoFixoPendente · gate de elegibilidade", () => {
     decidir.mockResolvedValue({ permite: true });
     expect(await enviarTextoFixoPendente(admin(CHANNEL_PROVIDER_META, new Date().toISOString(), true))).toBe(1);
     expect(sendMessageHandler.mock.calls[0]?.[2]).toMatchObject({ type: "text", body: JOB.payload.fixed_body });
+  });
+
+  it.each([
+    [true, "text"], [false, "template"],
+  ] as const)("Flux usa a janela atual (aberta=%s) e o número do modelo", async (open, type) => {
+    decidir.mockResolvedValue({ permite: true });
+    expect(await enviarTextoFixoPendente(admin(CHANNEL_PROVIDER_AUCTAFLUX, open ? new Date().toISOString() : null, true))).toBe(1);
+    expect(selectSession).toHaveBeenCalledWith(expect.anything(), "org-1", "contact-1", "sess-1", undefined);
+    expect(sendMessageHandler.mock.calls[0]?.[2]).toMatchObject(type === "text"
+      ? { type: "text", body: JOB.payload.fixed_body }
+      : { type: "template", template_name: "retorno", template_language: "pt_BR" });
+    expect(sendMessageHandler).toHaveBeenCalledOnce();
+  });
+
+  it("Flux sem Utility elegível fora da janela não inicia transporte", async () => {
+    decidir.mockResolvedValue({ permite: true });
+    expect(await enviarTextoFixoPendente(admin(CHANNEL_PROVIDER_AUCTAFLUX, null, true, "MARKETING"))).toBe(0);
+    expect(sendMessageHandler).not.toHaveBeenCalled();
+    expect(statusUpdates).toContain("failed");
   });
 
   it("sink failed não é contado como envio nem completa o passo", async () => {

@@ -13,7 +13,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { ApiError } from "@/lib/api/types";
 import type { Actor, HandlerCtx } from "@/lib/api/handlers/types";
 import { audit } from "@/lib/audit";
-import { DeliveryRejectedError, OutboundAudioUnavailableError, OutboundLeaseLostError, OutboundPreflightDeferredError, OutboundSupersededError, type OutboundAttemptWrite } from "@/lib/channels/delivery-error";
+import { DeliveryRejectedError, OutboundAudioUnavailableError, OutboundLeaseLostError, OutboundPreflightDeferredError, OutboundSupersededError, OutboundWindowChangedError, type OutboundAttemptWrite } from "@/lib/channels/delivery-error";
 import { isWindowOpen } from "@/lib/agent-engine/guardrails/messaging-window";
 import {
   capabilitiesOf,
@@ -211,7 +211,8 @@ export async function sendMessageHandler(
   options?: {
     messageId?: string;
     beforeSend?: (message: Message) => Promise<void>;
-    beforeTransport?: (message: Message) => Promise<void>;
+    beforeTransport?: (message: Message, requiredWindow?: 'open' | 'closed') => Promise<void>;
+    reselectOnWindowChange?: boolean;
     loadAutomaticPreflight?: (scope:{conversationId:string;contactId:string;channelSessionId:string}) => Promise<AutomaticPreflight>;
     writeAttemptState?: (message: Message, change: OutboundAttemptWrite) => Promise<Message>;
     onPhase?: (phase: OutboundSendPhase) => void;
@@ -549,6 +550,10 @@ export async function sendMessageHandler(
   // e ainda assim mantido para não trocar o desfecho desse ramo defensivo.
   const provider = c.channel_sessions?.provider ?? DEFAULT_CHANNEL_PROVIDER;
   const adapter = getAdapter(provider);
+  const utilityFallback = input.type === "template" && capabilitiesOf(provider).utilityFollowupFallback === true &&
+    ctx.actor.type !== "user" && ctx.actor.type !== "responsible";
+  const reselectOnWindowChange = options?.reselectOnWindowChange && capabilitiesOf(provider).utilityFollowupFallback === true;
+  const lateTextWindow = reselectOnWindowChange && input.type === "text";
   const chatId = adapter.resolveRecipient({
     isGroup: c.is_group,
     groupChatId: c.group_chat_id,
@@ -579,6 +584,7 @@ export async function sendMessageHandler(
     !capabilitiesOf(provider).freeformOutsideWindow &&
     !isWindowOpen(new Date(), c.last_inbound_at ? new Date(c.last_inbound_at) : null)
   ) {
+    if (lateTextWindow) throw new OutboundWindowChangedError();
     // Proteção universal do sink, inclusive mídia e texto fixo. A cadeia do agente
     // já roda antes daqui; repeti-la consumiria pacing/quotas duas vezes.
     // Janela fechada não espera configuração nem sessão: falha terminal na linha,
@@ -616,7 +622,9 @@ export async function sendMessageHandler(
     if (updated) message = updated as unknown as Message;
   } else {
     let transportStarted = false;
+    let preflightStarted = false;
     const beginTransport = async () => {
+      preflightStarted = true;
       options?.onPhase?.('preflight');
       if ((ctx.actor.type !== "user" && ctx.actor.type !== "responsible")) {
         const preflight = await options?.loadAutomaticPreflight?.({conversationId:c.id,contactId:c.contact_id,channelSessionId:c.channel_session_id});
@@ -647,8 +655,12 @@ export async function sendMessageHandler(
             throw new OutboundPreflightDeferredError("human_in_control");
           throw new ApiError(403, "forbidden", undefined, ctx.requestId, "human_in_control");
         }
-        if (input.type !== "template" && !capabilitiesOf(provider).freeformOutsideWindow &&
-            !isWindowOpen(new Date(),latest.last_inbound_at ? new Date(latest.last_inbound_at) : null)) {
+        const windowOpen = isWindowOpen(new Date(), latest.last_inbound_at ? new Date(latest.last_inbound_at) : null);
+        if (utilityFallback && windowOpen) {
+          throw reselectOnWindowChange ? new OutboundWindowChangedError() : new OutboundSupersededError();
+        }
+        if (input.type !== "template" && !capabilitiesOf(provider).freeformOutsideWindow && !windowOpen) {
+          if (lateTextWindow) throw new OutboundWindowChangedError();
           throw new ApiError(403,"forbidden",undefined,ctx.requestId,"messaging_window_closed");
         }
       }
@@ -659,7 +671,7 @@ export async function sendMessageHandler(
         if(error) throw new ApiError(503,'internal_error',undefined,ctx.requestId,'automation_preflight_unavailable');
         if (data !== true) throw new ApiError(403,"forbidden",undefined,ctx.requestId,"contact_anonymized");
       }
-      await options?.beforeTransport?.(message);
+      await options?.beforeTransport?.(message, utilityFallback ? 'closed' : lateTextWindow ? 'open' : undefined);
       if (input.resolve_case_id) await assertCaseResolutionBeforeTransport(getRequestPool(), {
         organizationId: ctx.organization_id, messageId: message.id,
       });
@@ -705,17 +717,22 @@ export async function sendMessageHandler(
           requireApproved: (ctx.actor.type !== "user" && ctx.actor.type !== "responsible"),
         });
 
-        await beginTransport();
+        if (!utilityFallback) await beginTransport();
+        if (utilityFallback && !adapter.sendTemplate) throw new Error("template_not_supported");
         externalId = adapter.sendTemplate
           ? (
               await adapter.sendTemplate({
                 organizationId: ctx.organization_id,
+                channelSessionId: c.channel_session_id,
                 sessionRef: resolveSessionRef(c.channel_sessions),
                 to: chatId,
                 providerConversationId: c.provider_conversation_id,
                 name: input.template_name ?? "",
                 language: input.template_language ?? "",
                 values: input.template_values ?? {},
+                ...(utilityFallback ? {
+                  beforeTemplateTransport: beginTransport,
+                } : {}),
               })
             ).externalId
           : await sendTemplateForSession(supabase, {
@@ -786,7 +803,7 @@ export async function sendMessageHandler(
           },
         }));
       } else {
-        await beginTransport();
+        if (!lateTextWindow) await beginTransport();
         ({ externalId } = await adapter.send({
           organizationId: ctx.organization_id,
           channelSessionId: c.channel_session_id,
@@ -795,6 +812,7 @@ export async function sendMessageHandler(
           providerConversationId: c.provider_conversation_id,
           kind: input.type,
           body: input.body ?? "",
+          ...(lateTextWindow ? { beforeTextTransport: beginTransport } : {}),
           replyToExternalId: citada?.external_id ?? null,
         }));
       }
@@ -813,6 +831,14 @@ export async function sendMessageHandler(
     } catch (err) {
       if (transportStarted) options?.onPhase?.('persist_result');
       if (err instanceof OutboundLeaseLostError) throw err;
+      if (err instanceof OutboundWindowChangedError && !transportStarted) throw err;
+      if (utilityFallback && reselectOnWindowChange && !preflightStarted) {
+        const { data: latest, error } = await supabase.from("conversations").select("last_inbound_at")
+          .eq("organization_id", ctx.organization_id).eq("id", c.id).eq("channel_session_id", c.channel_session_id).maybeSingle();
+        if (!error && latest?.last_inbound_at && isWindowOpen(new Date(), new Date(latest.last_inbound_at))) {
+          throw new OutboundWindowChangedError();
+        }
+      }
       if (!transportStarted && (err instanceof OutboundSupersededError || err instanceof OutboundAudioUnavailableError)) {
         // Veto antes da rede: a mensagem sai de queued e não pode ser retomada.
         await writeState({ status: 'failed', error_code: err.message,
@@ -833,6 +859,7 @@ export async function sendMessageHandler(
       // canal — a URL assinada é montada antes de qualquer coisa tocar o adapter.
       const templateFailure = ["template_not_found", "template_definition_unavailable", "template_not_approved",
         "template_invalid_values", "template_missing_values", "template_not_supported", "template_incompleto",
+        "auctaflux_template_not_utility", "auctaflux_template_not_approved", "auctaflux_template_missing_values",
         "meta_credentials_lookup_failed", "meta_session_credentials_missing", "template_lookup_failed", "template_missing", "template_stale"]
         .find(reason => msg === reason || msg.startsWith(`${reason}:`));
       const code = (!transportStarted || (err instanceof DeliveryRejectedError && err.beforeTransport)) && templateFailure ? templateFailure
@@ -865,7 +892,11 @@ export async function sendMessageHandler(
       }
 
       const vetoed = !transportStarted && (ctx.actor.type !== "user" && ctx.actor.type !== "responsible") && err instanceof ApiError && err.status === 403;
-      const phase = vetoed ? 'rejected' : !transportStarted || (err instanceof DeliveryRejectedError && err.beforeTransport)
+      const refusedTemplate = utilityFallback && !transportStarted &&
+        (err instanceof DeliveryRejectedError ? !err.retryable :
+          ["template_not_found", "template_not_approved", "template_missing_values",
+            "template_invalid_values", "template_not_supported"].includes(templateFailure ?? ""));
+      const phase = vetoed || refusedTemplate ? 'rejected' : !transportStarted || (err instanceof DeliveryRejectedError && err.beforeTransport)
         ? 'prepared' : err instanceof DeliveryRejectedError ? 'rejected' : 'uncertain';
       const { data: updated } = await writeState({
           status: "failed",
@@ -876,7 +907,8 @@ export async function sendMessageHandler(
             phase,
             ...(err instanceof DeliveryRejectedError ? { retryable: err.retryable } : {}),
           } } } : {}),
-        }, transportStarted ? 'started' : 'prepared', phase, vetoed ? false : err instanceof DeliveryRejectedError ? err.retryable : undefined);
+        }, transportStarted ? 'started' : 'prepared', phase,
+        vetoed || refusedTemplate ? false : err instanceof DeliveryRejectedError ? err.retryable : undefined);
       if (updated) message = updated as unknown as Message;
     }
   }

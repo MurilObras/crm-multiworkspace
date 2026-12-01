@@ -20,7 +20,8 @@ import { discardPreparedOutbound } from '../edge/crm/discard-superseded-outbound
 import { followupJobGate, followupRetryDelay } from '../edge/crm/followup-job-gate';
 import type pg from 'pg';
 import { selectOutboundSession, type OutboundSession } from '@/lib/channels/resolve-outbound';
-import { followupNeedsTemplate, loadOfficialFollowupTemplate, type OfficialFollowupTemplate } from '@/lib/channels/followup-delivery';
+import { followupNeedsTemplate, isUnavailableFollowupTemplate, loadOfficialFollowupTemplate, type OfficialFollowupTemplate } from '@/lib/channels/followup-delivery';
+import { resolveUtilityFallbackSession } from '@/lib/channels/followup-template-catalog';
 
 import { withFields } from '../obs/logger';
 import type { JobRow } from '../queue/queue';
@@ -84,6 +85,7 @@ export const followupTurnPayloadSchema = z
     /** action mode `template` — corpo em `message_templates`. */
     template_id: z.string().uuid().optional(),
     fallback_template_id: z.string().uuid().optional(),
+    flow_fallback_template_id: z.string().uuid().optional(),
     fallback_template_values: z.record(z.string(), z.string()).optional(),
     volta_index: z.number().int().optional(),
     volta_total: z.number().int().optional(),
@@ -281,7 +283,11 @@ export function createFollowupTurnHandler(deps: FollowupTurnDeps) {
     }
 
     let target;
-    try { target = await resolveSendTarget(pool, tenantId, leadId, payload.followup_enrollment_id, payload.node_id); }
+    try {
+      const templateRef = payload.fallback_template_id ?? payload.flow_fallback_template_id;
+      const preferred = templateRef ? await resolveUtilityFallbackSession(deps.crmCfg.supabase, tenantId, templateRef) : undefined;
+      target = await resolveSendTarget(pool, tenantId, leadId, payload.followup_enrollment_id, payload.node_id, preferred);
+    }
     catch (error) {
       if (error instanceof Error && error.message === 'followup_paused') {
         await rescheduleJob(pool, job.id, ctx.workerId, { delayMs: 60_000, reason: 'followup_paused' });
@@ -369,6 +375,7 @@ async function resolveSendTarget(
   contactId: string,
   enrollmentId?: string,
   nodeId?: string,
+  preferredSessionId?: string,
 ): Promise<ReentrySendTarget> {
   let conversationId: string | null = null;
   if (enrollmentId) {
@@ -382,6 +389,9 @@ async function resolveSendTarget(
         !nodeId || enrollments[0].current_node_id !== nodeId) throw new Error('followup_inactive');
     conversationId = enrollments[0].conversation_id;
   }
+  const filters = [tenantId, contactId];
+  const boundFilter = conversationId ? `and c.id = $${filters.push(conversationId)}` : '';
+  const channelFilter = preferredSessionId ? `and c.channel_session_id = $${filters.push(preferredSessionId)}` : '';
   const { rows } = await pool.query<{
     id: string;
     channel_session_id: string | null;
@@ -400,9 +410,9 @@ async function resolveSendTarget(
        left join channel_sessions cs
          on cs.id = c.channel_session_id and cs.organization_id = c.organization_id
        where c.organization_id = $1 and c.contact_id = $2 and c.is_group = false
-         ${conversationId ? 'and c.id = $3' : ''}
+         ${boundFilter} ${channelFilter}
        order by c.last_message_at desc nulls last, c.id`,
-    conversationId ? [tenantId, contactId, conversationId] : [tenantId, contactId],
+    filters,
   );
   const conv = rows[0];
   if (conversationId && !conv) throw new Error('followup_conversation_not_found');
@@ -439,7 +449,9 @@ async function resolveSendTarget(
        order by cs.created_at asc, cs.id`,
     [tenantId],
   );
-  const selectedSession = selectOutboundSession(session.rows, { organizationId: tenantId, kind: 'text' });
+  const selectedSession = selectOutboundSession(session.rows, {
+    organizationId: tenantId, kind: 'text', sessionId: preferredSessionId,
+  });
   const channelSessionId = selectedSession?.id;
   if (channelSessionId === undefined) {
     throw new Error('followup_turn sem conversa/número do contato — impossível retomar o contato');
@@ -520,8 +532,18 @@ async function runFlowDrivenTurn(
 
   if (input.purpose === 'send_message') {
     if (followupNeedsTemplate(target.provider, target.lastInboundAt, clock())) {
-      const official = await loadOfficialFollowupTemplate(deps.crmCfg.supabase,
-        target.tenantId, target.channelSessionId, input.fallbackTemplateId, input.fallbackTemplateValues);
+      let official: OfficialFollowupTemplate;
+      try {
+        official = await loadOfficialFollowupTemplate(deps.crmCfg.supabase,
+          target.tenantId, target.channelSessionId, input.fallbackTemplateId, input.fallbackTemplateValues, target.provider);
+      } catch (error) {
+        if (!(error instanceof Error) || !isUnavailableFollowupTemplate(error.message)) throw error;
+        await discardPreparedOutbound(pool, { organizationId: target.tenantId, contactId: target.leadId,
+          conversationId: target.conversationId, jobId: job.id, workerId: ctx.workerId, kind: 'followup_turn' },
+        { code: 'followup_template_unavailable' });
+        await cancelJob(pool, job.id, ctx.workerId, error.message);
+        throw new JobSettledError('modelo oficial indisponível para o envio');
+      }
       const sent = await sendFixedOutbound(deps, job, pool, ctx, clock, target, official.body, false, official);
       if (sent) await complete(pool, { organizationId: target.tenantId, enrollmentId, nodeId, result: { kind: 'sent' } });
       return;

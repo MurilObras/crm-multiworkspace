@@ -5,10 +5,13 @@ const BASE_URL = "https://api-flux.aucta.tech/reseller/v1";
 export function auctaFluxRequest(
   workspaceId: string,
   apiKey: string,
-  path: "/connection" | "/messages",
+  path: "/connection" | "/messages" | "/templates" | "/messages/template",
   body?: object,
+  query?: URLSearchParams,
 ) {
-  return fetch(`${BASE_URL}/workspaces/${encodeURIComponent(workspaceId)}${path}`, {
+  const url = new URL(`${BASE_URL}/workspaces/${encodeURIComponent(workspaceId)}${path}`);
+  if (query) url.search = query.toString();
+  return fetch(url.toString(), {
     method: body ? "POST" : "GET",
     headers: {
       "Authorization": `Bearer ${apiKey}`,

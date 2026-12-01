@@ -17,6 +17,7 @@ import { useMessageTemplates } from "@/hooks/inbox/useMessageTemplates";
 import { useT } from "@/hooks/i18n/useT";
 
 import type { ConfigOf } from "./shared";
+import { useUtilityFallbackCatalog, UtilityFallbackForm } from "./UtilityFallbackForm";
 
 /**
  * O seletor de modelo, no lugar dos dois `<Input>` que pediam um UUID colado à
@@ -86,30 +87,32 @@ export function ActionForm({
   const [mode, setMode] = useState(config.mode);
   const [body, setBody] = useState(config.mode === "text" ? config.body : "");
   const [promptHint, setPromptHint] = useState(config.mode === "ai_message" ? config.prompt_hint : "");
-  const [fallbackTemplateId, setFallbackTemplateId] = useState(
-    config.mode === "ai_message" ? (config.fallback_template_id ?? "") : "",
-  );
+  const [fallbackTemplateId, setFallbackTemplateId] = useState(config.fallback_template_id ?? "");
+  const [fallbackTemplateValues, setFallbackTemplateValues] = useState(config.fallback_template_values ?? {});
   const [templateId, setTemplateId] = useState(config.mode === "template" ? config.template_id : "");
   const [error, setError] = useState<string | null>(null);
+  const { catalog, sync } = useUtilityFallbackCatalog();
 
   const commit = (next: {
     mode: ModoDaAcao;
     body: string;
     promptHint: string;
     fallbackTemplateId: string;
+    fallbackTemplateValues: Record<string, string>;
     templateId: string;
   }) => {
     const candidate =
       next.mode === "text"
         ? { mode: "text" as const, body: next.body }
         : next.mode === "ai_message"
-          ? {
-              mode: "ai_message" as const,
-              prompt_hint: next.promptHint,
-              ...(next.fallbackTemplateId.trim() ? { fallback_template_id: next.fallbackTemplateId } : {}),
-            }
+          ? { mode: "ai_message" as const, prompt_hint: next.promptHint }
           : { mode: "template" as const, template_id: next.templateId };
-    const parsed = actionConfigSchema.safeParse(candidate);
+    const parsed = actionConfigSchema.safeParse({
+      ...candidate,
+      ...(next.fallbackTemplateId ? { fallback_template_id: next.fallbackTemplateId } : {}),
+      ...(next.fallbackTemplateId && Object.keys(next.fallbackTemplateValues).length
+        ? { fallback_template_values: next.fallbackTemplateValues } : {}),
+    });
     if (!parsed.success) {
       setError(parsed.error.issues[0]?.message ?? t("Configuração inválida."));
       return;
@@ -118,7 +121,12 @@ export function ActionForm({
     onChange(parsed.data);
   };
 
-  const fields = { body, promptHint, fallbackTemplateId, templateId };
+  const fields = { body, promptHint, fallbackTemplateId, fallbackTemplateValues, templateId };
+  const escolherFallback = (value: string) => {
+    setFallbackTemplateId(value);
+    setFallbackTemplateValues({});
+    commit({ mode, ...fields, fallbackTemplateId: value, fallbackTemplateValues: {} });
+  };
 
   return (
     <div className="space-y-3">
@@ -175,18 +183,15 @@ export function ActionForm({
               }}
             />
           </div>
-          <div className="space-y-2">
+          {catalog.data?.enabled === false && <div className="space-y-2">
             <Label htmlFor="action-fallback">{t("Se a IA não conseguir escrever, mandar este modelo")}</Label>
             <SeletorDeModelo
               id="action-fallback"
               valor={fallbackTemplateId}
               permiteVazio
-              onChange={(v) => {
-                setFallbackTemplateId(v);
-                commit({ mode, ...fields, fallbackTemplateId: v });
-              }}
+              onChange={escolherFallback}
             />
-          </div>
+          </div>}
         </>
       ) : (
         <div className="space-y-2">
@@ -202,6 +207,15 @@ export function ActionForm({
           />
         </div>
       )}
+      {catalog.data?.enabled && (
+        <UtilityFallbackForm catalog={catalog.data} templateId={fallbackTemplateId}
+          values={fallbackTemplateValues} sync={sync} onSelect={escolherFallback}
+          onValuesChange={(values) => {
+            setFallbackTemplateValues(values);
+            commit({ mode, ...fields, fallbackTemplateValues: values });
+          }} />
+      )}
+      {catalog.isError && <p className="text-xs text-error-fg">{t("Não foi possível carregar os modelos oficiais.")}</p>}
       {error && <p className="text-xs text-error-fg">{error}</p>}
     </div>
   );

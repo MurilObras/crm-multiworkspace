@@ -11,6 +11,7 @@
  * se draft_graph ausente ou reprovado na validação estrutural/semântica.
  */
 import { randomUUID } from "node:crypto";
+import { resolveUtilityFallbackSession } from "@/lib/channels/followup-template-catalog";
 import type { NextRequest } from "next/server";
 
 import { ok, fail } from "@/lib/api/wrappers";
@@ -140,7 +141,19 @@ export async function POST(_req: NextRequest, ctx: RouteCtx): Promise<Response> 
   let session;
   if (sendsMessage) {
     try {
-      session = await resolveOutboundSession(admin, { organizationId: activeOrg.orgId, kind: "text" });
+      const fallbackIds = new Set(graph.nodes.flatMap(node =>
+        node.type === "action" && node.config.fallback_template_id ? [node.config.fallback_template_id] : []));
+      const selectedChannels = await Promise.all([...fallbackIds].map(templateId =>
+        resolveUtilityFallbackSession(admin, activeOrg.orgId, templateId)));
+      const channelIds = [...new Set(selectedChannels.filter(id => id !== undefined))];
+      if (channelIds.length > 1) {
+        return fail("validation_failed", "Escolha modelos da mesma conexão para este fluxo.", 422, {
+          requestId, details: { reason: "followup_template_channels_mismatch" },
+        });
+      }
+      session = await resolveOutboundSession(admin, {
+        organizationId: activeOrg.orgId, kind: "text", sessionId: channelIds[0],
+      });
     } catch {
       return fail("internal_error", "Não foi possível conferir a conexão do fluxo.", 500, { requestId });
     }
@@ -164,7 +177,7 @@ export async function POST(_req: NextRequest, ctx: RouteCtx): Promise<Response> 
       if (node.type !== "action") continue;
       try {
         await loadOfficialFollowupTemplate(admin, activeOrg.orgId, session.id,
-          node.config.fallback_template_id, node.config.fallback_template_values);
+          node.config.fallback_template_id, node.config.fallback_template_values, session.provider);
       } catch (err) {
         const reason = err instanceof Error ? err.message : "followup_template_invalid";
         return fail("validation_failed", "Fallback oficial do fluxo não está pronto para envio.", 422, {

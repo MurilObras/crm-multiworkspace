@@ -24,7 +24,7 @@ export async function discardPreparedOutbound(
   db: Queryable,
   input: { organizationId: string; contactId: string; conversationId: string; jobId: string; workerId: string;
     kind?: 'inbound_turn' | 'followup_turn' | 'case_reply_turn' },
-  reason: { code: 'inbound_superseded' | 'required_audio_no_longer_eligible' | 'followup_inactive' | 'human_in_control'; maxSequence?: number },
+  reason: { code: 'inbound_superseded' | 'required_audio_no_longer_eligible' | 'followup_inactive' | 'human_in_control' | 'followup_template_unavailable'; maxSequence?: number },
 ): Promise<void> {
   const { rows } = await db.query<{ owned: boolean }>(
     `with owner as materialized (
@@ -68,6 +68,7 @@ export async function discardPreparedOutbound(
     [input.jobId, input.organizationId, input.contactId, input.workerId, input.conversationId, reason.code,
       reason.code === 'inbound_superseded' ? 'Resposta dispensada porque chegou uma nova mensagem.'
         : reason.code === 'human_in_control' ? 'Resposta dispensada porque o atendimento humano assumiu.'
+        : reason.code === 'followup_template_unavailable' ? 'O modelo oficial do retorno deixou de estar disponível.'
         : reason.code === 'followup_inactive' ? 'Retorno dispensado porque a inscrição foi pausada, encerrada ou mudou de etapa.'
         : 'Recepção com áudio dispensada porque a configuração ou a etapa mudou.', reason.maxSequence ?? null,
       input.kind ?? (reason.code === 'followup_inactive' ? 'followup_turn' : 'inbound_turn')],
