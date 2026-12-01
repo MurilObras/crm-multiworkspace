@@ -80,6 +80,7 @@ async function contexto(
     // que é a catraca funcionando.
     .select(`id, ${CHANNEL_SESSION_REF_COLUMNS}`)
     .eq("id", sessao.id)
+    .eq("organization_id", org.orgId)
     .maybeSingle();
 
   const provider = ((linha?.provider as string) ?? DEFAULT_CHANNEL_PROVIDER) as ChannelProvider;
@@ -156,6 +157,9 @@ export async function POST(req: NextRequest): Promise<Response> {
 
   try {
     if (corpo.acao === "criar") {
+      if (!adapter.templates.create) {
+        return fail("not_implemented", "Este canal não cria definições.", 501, { requestId });
+      }
       if (!corpo.name || !corpo.language || !Array.isArray(corpo.components)) {
         return fail("invalid_request", "Faltam nome, idioma ou conteúdo.", 400, { requestId });
       }

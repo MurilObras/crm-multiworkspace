@@ -15,6 +15,7 @@ export const CHANNEL_CAPABILITIES: Record<ChannelProvider, ChannelCapabilities> 
   waha: {
     freeformOutsideWindow: true,
     requiresTemplates: false,
+    utilityFollowupFallback: false,
     // Não há WABA por trás: não existe definição aprovada para gerir.
     canManageTemplates: false,
     banRisk: true,
@@ -27,6 +28,7 @@ export const CHANNEL_CAPABILITIES: Record<ChannelProvider, ChannelCapabilities> 
   meta_cloud: {
     freeformOutsideWindow: false,
     requiresTemplates: true,
+    utilityFollowupFallback: false,
     // A Graph API cria e edita definições; o repo hoje só ESPELHA, e é essa
     // lacuna que a capability torna visível em vez de deixar implícita.
     canManageTemplates: true,
@@ -62,6 +64,7 @@ export const CHANNEL_CAPABILITIES: Record<ChannelProvider, ChannelCapabilities> 
   zernio: {
     freeformOutsideWindow: false,
     requiresTemplates: true,
+    utilityFollowupFallback: false,
     canManageTemplates: true,
     banRisk: false,
     minIntervalMs: 6000,
@@ -72,6 +75,7 @@ export const CHANNEL_CAPABILITIES: Record<ChannelProvider, ChannelCapabilities> 
   auctaflux: {
     freeformOutsideWindow: false,
     requiresTemplates: true,
+    utilityFollowupFallback: true,
     canManageTemplates: false,
     banRisk: false,
     minIntervalMs: 6000,

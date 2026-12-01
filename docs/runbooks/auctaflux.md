@@ -3,8 +3,9 @@
 A integração atual conecta uma instância já ativa na Flux a uma organização.
 A caixa de entrada envia e recebe texto, espelha mensagens de texto enviadas
 pelo celular e recebe status de envio, entrega, leitura e falha. A Flux aplica a
-janela de atendimento do WhatsApp. Modelos aprovados, anexos e importação de
-histórico ficam fora desta primeira versão.
+janela de atendimento do WhatsApp. Os Follow-ups podem usar um modelo Utility
+aprovado quando a janela estiver fechada. Anexos e importação de histórico
+continuam fora do escopo da integração.
 
 ## Configuração
 
@@ -31,6 +32,19 @@ ao desativar a integração.
 Mantenha cada instância Flux dedicada ao número que foi cadastrado. Para
 trocar o número, encerre o encaminhamento anterior e use uma nova instância.
 Assim recibos e mensagens atrasados da instância anterior continuam separados.
+
+## Lembrete com economia de templates
+
+Em **Agente de IA → Follow-ups**, adicione uma ação de texto e escolha
+**Sincronizar modelos aprovados**. Selecione o Utility daquela conexão e
+preencha os campos indicados pelo texto do modelo. Use a sincronização de novo
+depois que a Meta aprovar ou alterar um modelo. O número vem do modelo
+selecionado, inclusive se o workspace tiver outras conexões.
+
+O fluxo escolhe texto livre quando o contato tem janela aberta. Fora da janela,
+o worker confere na Flux se o modelo ainda está aprovado como Utility antes
+do envio. Sem modelo elegível, o passo é interrompido. A confirmação de entrega
+continua chegando ao Inbox pela integração existente.
 
 ## Reverter a versão do aplicativo
 

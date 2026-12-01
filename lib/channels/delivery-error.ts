@@ -33,6 +33,14 @@ export class OutboundSupersededError extends DeliveryRejectedError {
   }
 }
 
+/** A janela mudou antes do POST. Só uma intenção ainda preparada pode ser refeita. */
+export class OutboundWindowChangedError extends Error {
+  constructor() {
+    super('followup_window_changed');
+    this.name = 'OutboundWindowChangedError';
+  }
+}
+
 /** Aprovação ou etapa deixou de permitir o áudio; o agente pode seguir por texto. */
 export class OutboundAudioUnavailableError extends DeliveryRejectedError {
   constructor(reason: 'audio_approval_revoked' | 'audio_stage_mismatch' | 'audio_already_used' | 'audio_text_preference') {

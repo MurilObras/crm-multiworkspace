@@ -87,6 +87,110 @@ async function stalePreflightScenario(requeue = false) {
   return {aDb,aGate,aReady,bGate,bReady,remote,attempt,readState};
 }
 
+describe('janela do WhatsApp oficial via Flux no envio durável', () => {
+  const template = { name: 'utility_reminder', language: 'pt_BR', values: {} };
+  async function setup(open: boolean) {
+    await db.pool.query('alter table channel_sessions add column if not exists zernio_account_id text');
+    await db.pool.query("update channel_sessions set provider='auctaflux'");
+    await db.pool.query(`update job_queue set payload=payload || '{"purpose":"send_message",
+      "fallback_template_id":"10000000-0000-4000-8000-000000000020"}'::jsonb`);
+    await db.pool.query(`create table if not exists meta_templates(organization_id uuid,channel_session_id uuid,
+      name text,language text,status text,contract_hash text,components jsonb,parameter_format text)`);
+    await db.pool.query('truncate meta_templates');
+    await db.pool.query('insert into meta_templates values($1,$2,$3,$4,$5,$6,$7,$8)',
+      [ORG, SESSION, template.name, template.language, 'APPROVED', 'hash', '[{"type":"BODY","text":"Lembrete"}]', 'POSITIONAL']);
+    await setWindow(open);
+    const adapter = getAdapter('auctaflux');
+    vi.spyOn(adapter, 'isConfigured').mockReturnValue(true);
+    const templatePosted = vi.fn(async () => ({ externalId: 'wamid.utility' }));
+    const textPosted = vi.fn(async () => ({ externalId: 'wamid.text' }));
+    const prepareTemplate = vi.spyOn(adapter, 'sendTemplate').mockImplementation(async (envelope) => {
+      await envelope.beforeTemplateTransport?.();
+      return templatePosted();
+    });
+    vi.spyOn(adapter, 'send').mockImplementation(async (envelope) => {
+      await envelope.beforeTextTransport?.();
+      return textPosted();
+    });
+    return { templatePosted, textPosted, prepareTemplate };
+  }
+
+  async function setWindow(open: boolean) {
+    await db.pool.query("update conversations set last_inbound_at=now() - case when $1 then interval '1 hour' else interval '25 hours' end", [open]);
+  }
+
+  it.each([true, false])('seleciona o transporte esperado na janela aberta=%s', async (open) => {
+    const transport = await setup(open);
+    await claim('worker');
+    const result = await sendTurnMessage(db.pool, { supabase: db.supabase }, {
+      ...input('worker'), ...(open ? {} : { template }),
+    });
+    expect(result.kind).toBe('sent');
+    expect(transport.textPosted).toHaveBeenCalledTimes(open ? 1 : 0);
+    expect(transport.templatePosted).toHaveBeenCalledTimes(open ? 0 : 1);
+  });
+
+  it.each([true, false])('revalida no CAS e troca de modalidade com o mesmo ID, começando com janela aberta=%s', async (open) => {
+    const transport = await setup(open);
+    await claim('worker');
+    // Esta última chamada ocorre depois do pré-voo JS e antes do CAS no banco.
+    let checks = 0;
+    const first = await sendTurnMessage(db.pool, { supabase: db.supabase }, {
+      ...input('worker'), ...(open ? {} : { template }),
+      beforePersist: async () => { if (++checks === 2) await setWindow(!open); },
+    });
+    expect(first.kind).toBe('queued');
+    expect(transport.templatePosted).not.toHaveBeenCalled();
+    expect(transport.textPosted).not.toHaveBeenCalled();
+    await rescheduleJob(db.pool, JOB, 'worker', { delayMs: 0, reason: 'followup_send_queued' });
+    await claim('inline');
+    const second = await sendInlineTurnMessage(db.pool, db.supabase, {
+      organization_id: ORG, actor: { type: 'webhook_source', id: JOB }, requestId: 'test',
+    }, JOB, CONTACT, 'inline', async () => open
+      ? { conversation_id: CONV, type: 'template', body: 'Lembrete', template_name: template.name, template_language: template.language }
+      : { conversation_id: CONV, type: 'text', body: 'Oi' });
+    expect(second).toMatchObject({ status: 'sent', id: 'crmMessageId' in first ? first.crmMessageId : null });
+    expect(transport.templatePosted).toHaveBeenCalledTimes(open ? 1 : 0);
+    expect(transport.textPosted).toHaveBeenCalledTimes(open ? 0 : 1);
+    expect((await db.pool.query('select type, body, template_name from messages')).rows).toEqual([
+      { type: open ? 'template' : 'text', body: open ? 'Lembrete' : 'Oi', template_name: open ? template.name : null },
+    ]);
+  });
+
+  it('reavalia o texto se a janela reabrir durante a consulta de um modelo pausado', async () => {
+    const transport = await setup(false);
+    transport.prepareTemplate.mockImplementationOnce(async () => {
+      await setWindow(true);
+      throw new DeliveryRejectedError('auctaflux_template_not_approved', false, true);
+    });
+    await claim('worker');
+    const result = await sendTurnMessage(db.pool, { supabase: db.supabase }, { ...input('worker'), template });
+    expect(result.kind).toBe('queued');
+    expect((await worker('worker')).kind).toBe('sent');
+    expect(transport.templatePosted).not.toHaveBeenCalled();
+    expect(transport.textPosted).toHaveBeenCalledOnce();
+  });
+
+  it('encerra a intenção sem reenvio se o modelo ficar indisponível na retomada', async () => {
+    const transport = await setup(true);
+    await claim('worker');
+    let checks = 0;
+    const first = await sendTurnMessage(db.pool, { supabase: db.supabase }, {
+      ...input('worker'), beforePersist: async () => { if (++checks === 2) await setWindow(false); },
+    });
+    expect(first.kind).toBe('queued');
+    const second = await sendInlineTurnMessage(db.pool, db.supabase, {
+      organization_id: ORG, actor: { type: 'webhook_source', id: JOB }, requestId: 'test',
+    }, JOB, CONTACT, 'worker', async () => { throw new Error('followup_template_not_approved'); });
+    expect(second.status).toBe('failed');
+    expect((await db.pool.query('select status, error_code from messages')).rows).toEqual([
+      { status: 'failed', error_code: 'followup_template_not_approved' },
+    ]);
+    expect(transport.templatePosted).not.toHaveBeenCalled();
+    expect(transport.textPosted).not.toHaveBeenCalled();
+  });
+});
+
 describe('N1 — owner expirado não reclassifica a tentativa atual', () => {
   it.each([false,true])('A → B → A tardio → C mantém um único transporte (requeue=%s)', async (requeue) => {
     const s = await stalePreflightScenario(requeue);

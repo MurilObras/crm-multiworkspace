@@ -57,4 +57,13 @@ describe("fallback usa o contrato existente do template", () => {
     await expect(loadOfficialFollowupTemplate(fakeDb(), "org-1", "session-1", "template-1"))
       .rejects.toThrow("followup_template_missing_values");
   });
+  it("só prepara um fallback Utility no canal da Flux", async () => {
+    const marketingDb = fakeDb({ ...definition, category: "MARKETING" });
+    await expect(loadOfficialFollowupTemplate(marketingDb, "org-1", "session-1", "template-1", { "1": "Ana" }, "auctaflux"))
+      .rejects.toThrow("followup_template_not_utility");
+    await expect(loadOfficialFollowupTemplate(fakeDb({ ...definition, category: "UTILITY" }),
+      "org-1", "session-1", "template-1", { "1": "Ana" }, "auctaflux")).resolves.toMatchObject({ body: "Olá Ana!" });
+    await expect(loadOfficialFollowupTemplate(marketingDb, "org-1", "session-1", "template-1", { "1": "Ana" }, "zernio"))
+      .resolves.toMatchObject({ body: "Olá Ana!" });
+  });
 });

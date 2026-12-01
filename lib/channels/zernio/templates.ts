@@ -138,7 +138,7 @@ async function call<T>(
   return json as T;
 }
 
-export const zernioTemplateOps: ChannelTemplateOps = {
+export const zernioTemplateOps: Required<ChannelTemplateOps> = {
   async list({ organizationId, sessionRef }): Promise<ChannelTemplate[]> {
     const j = await call<{ templates?: RawTemplate[] }>(
       { organizationId, sessionRef },
