@@ -22,6 +22,7 @@ import type pg from 'pg';
 import { selectOutboundSession, type OutboundSession } from '@/lib/channels/resolve-outbound';
 import { followupNeedsTemplate, isUnavailableFollowupTemplate, loadOfficialFollowupTemplate, type OfficialFollowupTemplate } from '@/lib/channels/followup-delivery';
 import { resolveUtilityFallbackSession } from '@/lib/channels/followup-template-catalog';
+import { capabilitiesOf } from '@/lib/channels/capabilities';
 
 import { withFields } from '../obs/logger';
 import type { JobRow } from '../queue/queue';
@@ -537,7 +538,8 @@ async function runFlowDrivenTurn(
         official = await loadOfficialFollowupTemplate(deps.crmCfg.supabase,
           target.tenantId, target.channelSessionId, input.fallbackTemplateId, input.fallbackTemplateValues, target.provider);
       } catch (error) {
-        if (!(error instanceof Error) || !isUnavailableFollowupTemplate(error.message)) throw error;
+        if (!capabilitiesOf(target.provider).utilityFollowupFallback ||
+            !(error instanceof Error) || !isUnavailableFollowupTemplate(error.message)) throw error;
         await discardPreparedOutbound(pool, { organizationId: target.tenantId, contactId: target.leadId,
           conversationId: target.conversationId, jobId: job.id, workerId: ctx.workerId, kind: 'followup_turn' },
         { code: 'followup_template_unavailable' });
