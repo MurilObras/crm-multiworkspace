@@ -767,7 +767,7 @@ export interface RunBeforeSendArgs {
    * Roda na carga do ctx SOB o lock, complementando a camada determinística. Ausente = camada
    * semântica off (gate no-op). A montagem/ordem final da cadeia é da F4-08.
    */
-  classifyPromiseSemantic?: (body: string) => Promise<PromiseClassification>;
+  classifyPromiseSemantic?: (body: string, freeEnrollment?: PromiseTable['freeEnrollment']) => Promise<PromiseClassification>;
   /**
    * Modo do gate de disclosure (F4-05) quando a 1ª mensagem sai sem disclosure: 'inject'
    * (default conservador — o disclosure é sempre adicionado, garantindo a apresentação) ou
@@ -853,7 +853,9 @@ export async function runBeforeSend(args: RunBeforeSendArgs): Promise<BeforeSend
     const promise = await loadPromiseTable(client, args.tenantId);
     // Camada semântica (F4-02): a chamada de modelo (async) roda AQUI, sob o lock, e o
     // veredito entra no ctx para o `semanticPromiseGate` (sync) ler. Ausente = camada off.
-    const semanticPromise = args.classifyPromiseSemantic ? await args.classifyPromiseSemantic(args.body) : null;
+    const semanticPromise = args.classifyPromiseSemantic
+      ? await args.classifyPromiseSemantic(args.body, promise?.table.freeEnrollment)
+      : null;
     // Disclosure (F4-05): template por ponteiro da org + detecção de 1º outbound via
     // send_ledger (só conta se há template — sem template o gate é no-op de qualquer forma).
     const disclosure = await loadDisclosureTemplate(client, args.tenantId);

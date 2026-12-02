@@ -49,6 +49,10 @@ let updateErro: { message: string } | null = null;
 let rpcErro: { message: string } | null = null;
 let ultimoUpdate: Record<string, unknown> | null = null;
 let ultimaRpc: Record<string, unknown> | null = null;
+let fluxosAtivos: string[] = [];
+let inscricoesVivas: string[] = [];
+let automacoesAtivas: string[] = [];
+let falhaAoConsultarFollowup = false;
 
 /** Imita o builder do PostgREST: encadeável, o efeito acontece no `await`. */
 function cadeia(rotulo: string): Record<string, unknown> {
@@ -71,6 +75,23 @@ function cadeia(rotulo: string): Record<string, unknown> {
 const admin = {
   from(tabela: string) {
     return {
+      select() {
+        const rows = tabela === "followup_flow_pointers" ? fluxosAtivos
+          : tabela === "followup_enrollments" ? inscricoesVivas
+          : tabela === "automation_rules" ? automacoesAtivas : [];
+        const result = {
+          data: rows.map((id) => ({ id })),
+          error: falhaAoConsultarFollowup ? { message: "indisponível" } : null,
+        };
+        const query = {
+          eq: () => query,
+          in: () => query,
+          not: () => query,
+          limit: async () => result,
+          maybeSingle: async () => ({ data: null }),
+        };
+        return query;
+      },
       update(payload: Record<string, unknown>) {
         ultimoUpdate = payload;
         return cadeia(`update:${tabela}`);
@@ -107,6 +128,10 @@ beforeEach(() => {
   rpcErro = null;
   ultimoUpdate = null;
   ultimaRpc = null;
+  fluxosAtivos = [];
+  inscricoesVivas = [];
+  automacoesAtivas = [];
+  falhaAoConsultarFollowup = false;
   audit.mockClear();
   garantirLeadDaConversa.mockClear();
   garantirLeadDaConversa.mockResolvedValue({ criado: true, leadId: "lead-1" } as never);
@@ -328,6 +353,38 @@ describe("os dois canais usam o mesmo passo", () => {
     const agente = sequencia.indexOf("rpc:ai_agent.dispatch_requested");
     expect(followup).toBeGreaterThanOrEqual(0);
     expect(agente).toBeGreaterThan(followup);
+  });
+
+  it("despacha o inbound Flux antes do trabalho de follow-up quando o workspace não tem fluxo aplicável", async () => {
+    vi.mocked(acelerarPipelineDeEventos).mockImplementationOnce(async () => {
+      sequencia.push("acelerar-followup");
+    });
+    await rodar({ origem: "auctaflux_webhook" });
+    expect(sequencia.slice(-2)).toEqual(["rpc:ai_agent.dispatch_requested", "acelerar-followup"]);
+  });
+
+  it.each(["fluxo ativo", "inscrição viva de fluxo desativado", "automação ativa", "leitura indisponível"])(
+    "preserva a ordem de follow-up no inbound Flux quando há %s",
+    async (estado) => {
+      if (estado === "fluxo ativo") fluxosAtivos = ["fluxo"];
+      if (estado.startsWith("inscrição")) inscricoesVivas = ["inscrição"];
+      if (estado === "automação ativa") automacoesAtivas = ["roteia a conversa"];
+      if (estado.startsWith("leitura")) falhaAoConsultarFollowup = true;
+      vi.mocked(acelerarPipelineDeEventos).mockImplementationOnce(async () => {
+        sequencia.push("acelerar-followup");
+      });
+      await rodar({ origem: "auctaflux_webhook" });
+      expect(sequencia.slice(-2)).toEqual(["acelerar-followup", "rpc:ai_agent.dispatch_requested"]);
+    },
+  );
+
+  it("grava o PARAR e reage aos follow-ups antes do despacho Flux", async () => {
+    vi.mocked(acelerarPipelineDeEventos).mockImplementationOnce(async () => {
+      sequencia.push("acelerar-followup");
+    });
+    await rodar({ origem: "auctaflux_webhook", texto: "PARAR" });
+    expect(sequencia[0]).toBe("update:contacts");
+    expect(sequencia.slice(-2)).toEqual(["acelerar-followup", "rpc:ai_agent.dispatch_requested"]);
   });
 
   it("o vocabulário do opt-out vive num lugar só", () => {

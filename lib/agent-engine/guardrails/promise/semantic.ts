@@ -23,6 +23,7 @@ import type { Logger } from '../../obs/logger';
 import type { ProviderRegistry } from '../../edge/llm/providers';
 import { runModelCall, type LlmEdgeConfig } from '../../edge/llm/run-model-call';
 import type { LlmResolveOverride } from '../../edge/llm/credentials';
+import type { PromiseTable } from './table';
 
 /** Veredito binário do classificador. suspectPhrase = null quando isPromise = false. */
 export interface PromiseClassification {
@@ -100,9 +101,21 @@ export async function classifyPromise(
   db: pg.Pool,
   cfg: LlmEdgeConfig,
   ids: { tenantId: string; leadId?: string | null; jobId?: string },
-  args: { candidate: string; model?: string; llmOverride?: LlmResolveOverride },
+  args: {
+    candidate: string;
+    agentId?: string | undefined;
+    freeEnrollment?: PromiseTable['freeEnrollment'];
+    model?: string;
+    llmOverride?: LlmResolveOverride;
+  },
   deps: { registry?: ProviderRegistry; log: Logger },
 ): Promise<PromiseClassification> {
+  const enrollment = args.freeEnrollment;
+  if (enrollment && enrollment.agentId === args.agentId &&
+      args.candidate.trim() === `A inscrição para ${enrollment.eventName} é gratuita.`) {
+    return { isPromise: false, suspectPhrase: null };
+  }
+
   const call = await runModelCall(
     db,
     cfg,

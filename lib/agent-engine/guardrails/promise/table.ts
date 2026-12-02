@@ -10,7 +10,13 @@
  * promessa (gate no-op) — opt-in por publicar uma tabela.
  */
 import type pg from 'pg';
+import { z } from 'zod';
 import type { Queryable } from '../../queue/queue';
+
+const freeEnrollmentSchema = z.object({
+  agentId: z.uuid(),
+  eventName: z.string().min(1).max(100).regex(/^[\p{L}\p{N}]+(?: [\p{L}\p{N}]+)*$/u),
+});
 
 /**
  * Valores estruturados PERMITIDOS. Cada campo é uma dimensão de risco comercial;
@@ -24,6 +30,8 @@ export interface PromiseTable {
   maxDiscountPercent?: number;
   /** Teto de parcelas: parcelamento candidato ACIMA disso → veto. */
   maxInstallments?: number;
+  /** Inscrição sem custo confirmada pelo operador para um único agente. */
+  freeEnrollment?: z.infer<typeof freeEnrollmentSchema>;
 }
 
 export interface LoadedPromiseTable {
@@ -32,7 +40,7 @@ export interface LoadedPromiseTable {
   versionId: string;
 }
 
-/** Valida o shape do jsonb antes de publicar: só números finitos ≥ 0 nos campos conhecidos. */
+/** Valida valores comerciais e a declaração de gratuidade antes de publicar. */
 export function validatePromiseTable(values: unknown): PromiseTable {
   if (typeof values !== 'object' || values === null || Array.isArray(values)) {
     throw new Error('tabela de promessa inválida: esperado objeto de valores permitidos');
@@ -47,6 +55,7 @@ export function validatePromiseTable(values: unknown): PromiseTable {
     }
     table[key] = v;
   }
+  if (o.freeEnrollment !== undefined) table.freeEnrollment = freeEnrollmentSchema.parse(o.freeEnrollment);
   return table;
 }
 
@@ -97,7 +106,7 @@ export async function loadPromiseTable(db: Queryable, tenantId: string): Promise
   const { rows } = await db.query<{ version_id: string; values: unknown }>(
     `select v.id as version_id, v.values
      from promise_table_pointers p
-     join promise_table_versions v on v.id = p.version_id
+     join promise_table_versions v on v.id = p.version_id and v.organization_id = p.organization_id
      where p.organization_id = $1`,
     [tenantId],
   );

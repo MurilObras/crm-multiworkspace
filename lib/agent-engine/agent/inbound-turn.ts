@@ -144,7 +144,7 @@ import { renderTemplateBody } from '@/lib/channels/meta/render-template';
 import { sendInBubbles } from './split-message';
 import type { DisclosureMode } from '../guardrails/disclosure/template';
 import { decidePromise } from '../guardrails/promise/engine';
-import { loadPromiseTable } from '../guardrails/promise/table';
+import { loadPromiseTable, type PromiseTable } from '../guardrails/promise/table';
 import { classifyPromise } from '../guardrails/promise/semantic';
 import { expectativaDeAtendimento } from '@/lib/escalacao/disponibilidade';
 import { diffCheckpoint } from '@/lib/leads/checkpoint-diff';
@@ -2255,13 +2255,14 @@ async function executarTurnoDoAgente(
   // camada off (gate no-op). CUSTO: uma chamada de modelo POR ENVIO quando ligada.
   const semanticClassifier =
     camadaLigada(camadas.promessa_semantica, deps.knobs.promiseSemantic?.enabled === true)
-      ? (candidate: string) =>
+      ? (candidate: string, freeEnrollment?: PromiseTable['freeEnrollment']) =>
           classifyPromise(
             pool,
             deps.llmCfg,
             { tenantId, leadId, jobId: job.id },
             {
               candidate,
+              ...(job.kind === 'inbound_turn' ? { agentId: agentConfig?.agentId, freeEnrollment } : {}),
               ...argsAux(deps.knobs.promiseSemantic?.model),
             },
             { ...(deps.registry !== undefined ? { registry: deps.registry } : {}), log: runLog },
@@ -2709,7 +2710,10 @@ async function executarTurnoDoAgente(
             ...(deps.knobs.disclosureMode !== undefined ? { disclosureMode: deps.knobs.disclosureMode } : {}),
             // Gate 5 (F4-02): classificador semântico roteado pelo MESMO seam agnóstico (budget
             // da org checado nele). Closure com tenant/lead/job da ROW fechados — nunca do payload.
-            ...(semanticClassifier !== undefined ? { classifyPromiseSemantic: semanticClassifier } : {}),
+            ...(semanticClassifier !== undefined ? {
+              classifyPromiseSemantic: (candidate: string, freeEnrollment?: PromiseTable['freeEnrollment']) =>
+                semanticClassifier(candidate, outboundMedia === undefined ? freeEnrollment : undefined),
+            } : {}),
             // `finalBody` = corpo após a cadeia (o disclosureGate F4-05 pode prependar o
             // disclosure via inject); é ELE que vai ao canal, não o `body` capturado da tool.
             send: (finalBody: string) => {

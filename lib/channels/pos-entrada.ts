@@ -44,12 +44,34 @@ import { logger } from "@/lib/logger";
 import type { createAdminClient } from "@/lib/supabase/admin";
 import { ehPedidoDeOptOut } from "@/lib/opt-out/deteccao";
 import { acelerarPipelineDeEventos } from "@/lib/dev/kick-local-pipeline";
+import { LIVE_STATUSES } from "@/lib/followup/reactivity";
 import { autorizarContatoParaIA } from "@/lib/ai/elegibilidade/autorizacao";
 import { casarCampanha, lerCampanhas } from "@/lib/ai/elegibilidade/campanha";
 import type { AtribuicaoDeAnuncio } from '@/lib/leads/atribuicao-de-anuncio';
 import { captureLeadAttribution } from '@/lib/dashboard/attribution';
 
 type Admin = ReturnType<typeof createAdminClient>;
+
+async function podeDespacharAntesDoFollowup(admin: Admin, entrada: EntradaDeMensagem): Promise<boolean> {
+  if (entrada.origem !== "auctaflux_webhook" || !entrada.messageId || ehPedidoDeOptOut(entrada.texto)) return false;
+
+  try {
+    // O drain também executa regras que podem vincular um agente à conversa.
+    // Com automação ou follow-up em curso, preserve o despacho depois do drain.
+    const [fluxos, inscricoes, automacoes] = await Promise.all([
+      admin.from("followup_flow_pointers").select("id").eq("organization_id", entrada.organizationId)
+        .eq("status", "active").not("active_version_id", "is", null).limit(1),
+      admin.from("followup_enrollments").select("id").eq("organization_id", entrada.organizationId)
+        .in("status", LIVE_STATUSES).limit(1),
+      admin.from("automation_rules").select("id").eq("organization_id", entrada.organizationId)
+        .eq("is_active", true).limit(1),
+    ]);
+    return !fluxos.error && !inscricoes.error && !automacoes.error &&
+      fluxos.data?.length === 0 && inscricoes.data?.length === 0 && automacoes.data?.length === 0;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Quem pediu para sair, sai — mas quem só usou a palavra, não.
@@ -100,10 +122,8 @@ export interface EntradaDeMensagem {
   /** Correlaciona a linha de auditoria com a request que a originou. */
   requestId?: string;
   /**
-   * Rótulo da origem, só para `metadata` e log.
-   *
-   * Não é decisão: nenhum passo abaixo ramifica por este valor. Serve para que,
-   * lendo o `event_log` meses depois, se saiba por onde a mensagem entrou.
+   * Origem atribuída pelo adaptador. Identifica a entrada AuctaFlux no despacho
+   * antecipado e preserva a origem em metadata e logs.
    */
   origem: string;
 }
@@ -120,25 +140,32 @@ export async function aplicarEfeitosPosEntrada(
 ): Promise<void> {
   const started = performance.now();
   const phases: Record<string, number> = {};
-  const measure = async (name: string, operation: () => Promise<void>) => {
+  const measure = async <T>(name: string, operation: () => Promise<T>): Promise<T> => {
     const before = performance.now();
-    try { await operation(); }
+    try { return await operation(); }
     finally { phases[name] = Math.round(performance.now() - before); }
   };
+  const despachar = () => measure("dispatch_event", () => pedirDespachoDoAgente(admin, entrada));
+  const avancarFollowup = () => measure("followup", () => acelerarPipelineDeEventos(admin, {
+    organizationId: entrada.organizationId,
+    contactId: entrada.contactId,
+    messageId: entrada.messageId,
+    texto: entrada.texto,
+  }));
   try {
     await measure('opt_out', () => aplicarOptOut(admin, entrada));
     await measure('lead', () => abrirDemanda(admin, entrada));
     await measure('campaign', () => avaliarCampanha(admin, entrada));
-    // A resposta do lead avança o follow-up AQUI. O despacho do agente (LLM)
-    // vem depois: no Hobby ele estoura o tempo da request e o próximo texto
-    // do fluxo ficava esperando o relógio.
-    await measure('followup', () => acelerarPipelineDeEventos(admin, {
-      organizationId: entrada.organizationId,
-      contactId: entrada.contactId,
-      messageId: entrada.messageId,
-      texto: entrada.texto,
-    }));
-    await measure('dispatch_event', () => pedirDespachoDoAgente(admin, entrada));
+    const despachoAntecipado = await measure("followup_check", () => podeDespacharAntesDoFollowup(admin, entrada));
+    // Fluxos e regras que podem decidir o roteamento continuam antes do despacho.
+    // Sem esse trabalho, o consumidor pode iniciar o atendimento durante o drain.
+    if (despachoAntecipado) {
+      try { await despachar(); }
+      finally { await avancarFollowup(); }
+    } else {
+      await avancarFollowup();
+      await despachar();
+    }
   } finally {
     logger.info('inbound_dispatch_timing', { organization_id: entrada.organizationId,
       message_id: entrada.messageId, elapsed_ms: Math.round(performance.now() - started), phases_ms: phases });
